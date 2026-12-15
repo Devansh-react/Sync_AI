@@ -1,0 +1,42 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test and coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+tests/.artifacts/
+*.tmp
+.pytest-of-*/
+
+# Local database dumps / temporary artifacts
+*.sql
+*.dump
+*.backup
+*.bak
+dumps/
+!docker/postgres/init/*.sql
+
+# IDE / OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local logs
+*.log
+logs/
