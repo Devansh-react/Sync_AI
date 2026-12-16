@@ -15,6 +15,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -358,6 +359,12 @@ def main(
         raise AssertionError(f"Unhandled command: {args.command}")
     except (ProvisioningError, CredentialError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except SQLAlchemyError as exc:
+        print(
+            f"ERROR: Database operation failed ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
         return 1
     finally:
         if owns_engine:

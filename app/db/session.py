@@ -26,6 +26,7 @@ def create_db_engine(database_url: str | None = None) -> Engine:
         url,
         pool_pre_ping=True,
         isolation_level="READ COMMITTED",
+        hide_parameters=True,
     )
 
 

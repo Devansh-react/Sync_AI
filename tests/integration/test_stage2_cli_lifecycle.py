@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.cli.credentials import main as cli_main
@@ -353,3 +354,40 @@ def test_cli_rotate_grace_manual_revoke_and_output_security(
             assert key not in err
         for credential_hash in _stored_hashes(session_factory):
             assert credential_hash.hex() not in err
+
+
+def test_cli_database_error_is_generic_and_never_prints_sensitive_details(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: sessionmaker[Session],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = make_stage2_settings()
+    api_key_sentinel = "synq_00000000-0000-0000-0000-000000000000.secret-sentinel"
+    hash_sentinel = "credential-hash-sentinel"
+
+    def fail_revoke(*args, **kwargs):
+        raise OperationalError(
+            f"INSERT INTO api_credentials (credential_hash) VALUES ('{hash_sentinel}')",
+            {"api_key": api_key_sentinel, "credential_hash": hash_sentinel},
+            RuntimeError(f"sensitive database detail {api_key_sentinel}"),
+        )
+
+    monkeypatch.setattr("app.cli.credentials.revoke_credential", fail_revoke)
+    exit_code, out, err = _run_cli(
+        ["revoke", "--credential-id", str(uuid4())],
+        capsys,
+        session_factory,
+        settings,
+    )
+    assert exit_code == 1
+    assert out == ""
+    assert "ERROR: Database operation failed (OperationalError)." in err
+    assert "Traceback" not in err
+    for sensitive in (
+        api_key_sentinel,
+        hash_sentinel,
+        "sensitive database detail",
+        "credential_hash",
+        "parameters",
+    ):
+        assert sensitive not in err

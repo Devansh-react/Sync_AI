@@ -409,7 +409,9 @@ An authenticated identity lacking permission receives `403`
 
 - `X-Platform-Admin-Key: <PLATFORM_ADMIN_API_KEY>` is the preferred header.
   `Authorization: Bearer <PLATFORM_ADMIN_API_KEY>` is also accepted for operator
-  convenience on admin routes.
+  convenience on admin routes. When both headers are supplied,
+  `X-Platform-Admin-Key` takes precedence and `Authorization` is ignored; an
+  incorrect `X-Platform-Admin-Key` returns `401` even if `Authorization` is valid.
 - The configured key must be at least 32 characters. It is compared with
   constant-time `hmac.compare_digest`. Missing/short configuration fails closed
   with `503` `{"detail": "Platform administration is not configured."}`.
@@ -607,7 +609,11 @@ never print keys or hashes.
 ```
 
 CLI exit code is `0` on success and `1` on expected validation, conflict, or
-not-found errors printed to stderr without secret material.
+not-found errors printed to stderr without secret material. Unexpected database
+errors also exit `1` with a generic message containing only the SQLAlchemy
+exception class; bind parameters and exception details are never printed. The
+shared engine sets `hide_parameters=True`, so values such as credential hashes
+are also omitted from database error messages and server logs.
 
 ## Seed data (`scripts/seed_data.py`)
 

@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.auth.api_key import extract_bearer_token
 from app.core.security import constant_time_equals, ensure_utc, utc_now
+from app.db.session import create_db_engine
 from app.schemas.provisioning import (
     CompanyProvisionRequest,
     CompanyProvisionResponse,
@@ -28,6 +29,16 @@ from tests.fixtures.stage2 import make_stage2_settings
 
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
 HMAC_SECRET = "unit-stage2-hmac-secret-0123456789abcdef"
+
+
+def test_create_db_engine_hides_bind_parameters() -> None:
+    engine = create_db_engine(
+        "postgresql+psycopg://unit_user:unit_pass@localhost:5432/unit_db"
+    )
+    try:
+        assert engine.hide_parameters is True
+    finally:
+        engine.dispose()
 
 
 def test_utc_helpers_reject_naive_and_normalize_aware_timestamps() -> None:
