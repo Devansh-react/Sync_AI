@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main, stage-1, stage-2]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -50,8 +50,14 @@ jobs:
       CREDENTIAL_LAST_USED_UPDATE_INTERVAL_SECONDS: "300"
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - name: Check out repository (SHA-256 compatible)
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          ref="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          git fetch --depth=1 origin "refs/heads/${ref}:refs/remotes/origin/${ref}"
+          git checkout --detach "refs/remotes/origin/${ref}"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
