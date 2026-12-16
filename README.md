@@ -1,13 +1,16 @@
-# Synq AI — Stage 1 Database Foundation
+# Synq AI — Stage 2 Authentication, Authorization, and Provisioning
 
-Stage 1 delivers the PostgreSQL data foundation for the Synq AI backend in
-`synq-fde`: six tenant-aware tables, one reversible Alembic migration, Docker
-Compose for PostgreSQL, an idempotent demo bootstrap script, a read-only
-health check, and a real-PostgreSQL test suite covering unit, integration,
-and concurrency behaviour.
+Stage 2 builds on the completed Stage 1 PostgreSQL foundation in `synq-fde`.
+It adds API-key authentication, role/identity authorization dependencies,
+transactional company provisioning, a protected platform-admin API, an
+administrative credential CLI, and environment-restricted seed data. The six
+tenant-aware Stage 1 tables, migration, Docker Compose configuration, and
+real-PostgreSQL tests remain in place; **no Stage 2 schema change or migration
+was required**.
 
-> **Scope:** Stage 1 only. There are no HTTP endpoints (`/events`, `/answers`),
-> authentication middleware, LLM/RAG logic, or Redis integration yet. See
+> **Scope:** Stages 1 and 2 only. `POST /events` and `POST /answers` business
+> logic is **not** implemented. Isolated test-only routes exercise the
+> authorization dependencies for the feed/reader permission matrix. See
 > [Out of scope / incomplete acceptance criteria](#out-of-scope--incomplete-acceptance-criteria).
 
 ## Stack and pinned dependencies
@@ -20,10 +23,13 @@ and concurrency behaviour.
 | psycopg | 3.3.10 (`psycopg[binary]`, psycopg 3 driver) |
 | Alembic | 1.20.1 |
 | pydantic-settings | 2.16.4 |
+| FastAPI | 0.168.1 |
+| Uvicorn | 0.58.0 |
+| httpx2 | 2.18.1 (used by Starlette 1.10's TestClient; `httpx` removed) |
 | pytest | 9.2.0 |
 
-Exact pins live in [`requirements.txt`](requirements.txt). No Redis, web
-framework, ORM wrapper, or other dependency is installed.
+Exact pins live in [`requirements.txt`](requirements.txt). No Redis, LLM/RAG
+framework, or other runtime dependency is installed.
 
 ## Directory structure
 
@@ -33,7 +39,7 @@ synq-fde/
 ├── .env                          # local secrets, git-ignored, never committed
 ├── .env.example                  # documented placeholders
 ├── .gitignore
-├── Dockerfile                    # optional Stage 1 app/healthcheck image
+├── Dockerfile                    # optional app/healthcheck image
 ├── README.md
 ├── alembic.ini                   # no credentials stored here
 ├── docker-compose.yml            # PostgreSQL 16.4 service + named volume
@@ -41,11 +47,23 @@ synq-fde/
 ├── requirements.txt
 ├── app/
 │   ├── __init__.py
-│   ├── main.py                   # placeholder entrypoint; no endpoints
+│   ├── main.py                   # FastAPI create_app()/app; no DB on import
+│   ├── api/
+│   │   ├── router.py             # includes protected admin router
+│   │   └── admin/
+│   │       └── companies.py      # POST /admin/companies
+│   ├── auth/
+│   │   ├── api_key.py            # Bearer extraction + credential re-exports
+│   │   ├── dependencies.py       # get_current_principal(), per-request session
+│   │   ├── permissions.py        # require_feed/reader/platform-admin deps
+│   │   └── principal.py          # immutable AuthenticatedPrincipal
+│   ├── cli/
+│   │   └── credentials.py        # python -m app.cli.credentials ...
 │   ├── core/
 │   │   ├── __init__.py
-│   │   ├── config.py             # pydantic-settings, URL derivation, secret guards
-│   │   └── credentials.py        # key generation + HMAC-SHA256 derivation
+│   │   ├── config.py             # pydantic-settings, URL/secret/Stage 2 policy guards
+│   │   ├── credentials.py        # synq_<key_id>.<secret> generation, parsing, HMAC
+│   │   └── security.py           # UTC helpers + constant-time comparison
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── base.py               # declarative Base + before_flush validation hook
@@ -59,7 +77,13 @@ synq-fde/
 │   │       ├── document.py
 │   │       ├── document_revision.py
 │   │       └── ingestion_event.py
-│   └── modules/                  # placeholders only (documents, events)
+│   ├── modules/                  # placeholders only (documents, events)
+│   ├── schemas/
+│   │   └── provisioning.py       # strict request/response schemas (no hashes)
+│   └── services/
+│       ├── authentication_service.py  # DB-backed key verification, throttle
+│       ├── credential_service.py      # issue/expire/rotate/revoke/list
+│       └── company_provisioning.py    # shared transactional provisioner
 ├── docker/
 │   └── postgres/
 │       └── init/
@@ -68,19 +92,21 @@ synq-fde/
 │   ├── env.py                    # shared settings / programmatic URL override
 │   ├── script.py.mako
 │   └── versions/
-│       └── 0001_initial_schema.py
+│       └── 0001_initial_schema.py  # unchanged from Stage 1; sole head
 ├── scripts/
 │   ├── __init__.py
-│   ├── bootstrap.py              # idempotent demo seed, one-time key display
-│   └── db_healthcheck.py         # connectivity + schema/revision checks
+│   ├── bootstrap.py              # Stage 1 dev demo seed (Alder/Birch)
+│   ├── db_healthcheck.py         # connectivity + schema/revision checks
+│   └── seed_data.py              # Stage 2 env-restricted, idempotent seed
 └── tests/
     ├── __init__.py
     ├── conftest.py               # disposable DB + transaction/committed fixtures
     ├── fixtures/
     │   ├── database.py           # synq_test_<12 hex> create/drop + Alembic helpers
-    │   └── data.py               # Core row factories/inserts/error assertions
-    ├── unit/                     # config, credentials, ORM validation
-    ├── integration/              # migrations, catalog, constraints, JSONB, bootstrap
+    │   ├── data.py               # Core row factories/inserts/error assertions
+    │   └── stage2.py             # Stage 2 test app/settings/provisioning helpers
+    ├── unit/                     # config, credentials, security, schemas, ORM
+    ├── integration/              # Stage 1 DB suites + Stage 2 auth/API/CLI/seed
     └── concurrency/              # real multi-connection lock/race tests
 ```
 
@@ -227,6 +253,12 @@ has `company_id` as its leading column for company-scoped lookups.
 .\.venv\Scripts\alembic.exe downgrade base   # destructive to schema/data; dev only
 ```
 
+**Stage 2:** the existing Stage 1 schema already stores everything Stage 2
+needs (`companies`, `identities`, `api_credentials.key_id`, 32-byte
+`credential_hash`, `expires_at`, `revoked_at`, `last_used_at`). No table,
+column, or migration was added or changed, and `alembic check` still reports
+no drift.
+
 ## Quick start
 
 Prerequisites: Python 3.11+, Docker Desktop/Engine with Compose v2, and an
@@ -239,8 +271,11 @@ py -3.11 -m venv .venv
 
 # 2. Create local configuration and replace placeholder secrets
 Copy-Item .env.example .env
-# Edit .env: set a strong POSTGRES_PASSWORD and CREDENTIAL_HMAC_SECRET (32+ chars).
+# Edit .env with strong values for:
+#   POSTGRES_PASSWORD, CREDENTIAL_HMAC_SECRET (32+ chars),
+#   PLATFORM_ADMIN_API_KEY (32+ chars, separate from company keys).
 # Keep DATABASE_URL in sync, or remove DATABASE_URL to derive it from POSTGRES_*.
+# Leave CREDENTIAL_ALLOW_NON_EXPIRING=false unless non-expiring keys are required.
 
 # 3. Start PostgreSQL and wait for its healthcheck
 docker compose up -d postgres
@@ -251,36 +286,359 @@ docker compose ps
 .\.venv\Scripts\alembic.exe upgrade head
 .\.venv\Scripts\python.exe -m scripts.db_healthcheck --require-schema
 
-# 5. Seed demo data. Capture the one-time keys securely if you need them.
-.\.venv\Scripts\python.exe -m scripts.bootstrap
+# 5. Seed Stage 2 demo data (development/local/test/testing only).
+# Capture the one-time keys securely if you need them; reruns print no keys.
+.\.venv\Scripts\python.exe -m scripts.seed_data
+# Optional legacy Stage 1 demo seed (Alder/Birch): .\.venv\Scripts\python.exe -m scripts.bootstrap
+
+# 6. Optional: serve the protected admin API locally
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-The bootstrap step is optional for schema acceptance, but required if you want
-the Alder/Birch demo companies, identities, and credentials. Never paste its
-output into shared logs, tickets, or commits.
+`scripts.seed_data` and `scripts.bootstrap` are manual steps and never run
+automatically. Never paste their `SENSITIVE` output into shared logs, tickets,
+or commits. If `PLATFORM_ADMIN_API_KEY` is unset or shorter than 32 characters,
+`POST /admin/companies` fails closed with `503` rather than accepting requests.
 
 ### Environment variables
 
 | Variable | Required | Notes |
 | --- | --- | --- |
 | `APP_NAME` | no | Defaults to `Synq AI` |
-| `APP_ENV` | no | Defaults to `development` |
+| `APP_ENV` | no | Defaults to `development`. Seed script permits only `development`, `local`, `test`, `testing` (case-insensitive). |
 | `DATABASE_URL` | no* | Must be `postgresql+psycopg://...` with a database name. If set, it is authoritative and takes precedence over `POSTGRES_*`. |
 | `POSTGRES_DB` | Compose + fallback | Default `synq_db`; consumed by Compose and URL derivation |
 | `POSTGRES_USER` | Compose + fallback | Default `synq_user` |
 | `POSTGRES_PASSWORD` | Compose + fallback* | Required when `DATABASE_URL` is absent; Compose requires it |
 | `POSTGRES_HOST` | fallback | Default `localhost` |
 | `POSTGRES_PORT` | fallback | Default `5432`; also the published host port |
-| `CREDENTIAL_HMAC_SECRET` | bootstrap | Minimum 32 characters; server-side HMAC key |
+| `CREDENTIAL_HMAC_SECRET` | auth/issuance | Minimum 32 characters; server-side HMAC key. Changing it invalidates verification of existing stored hashes. |
+| `PLATFORM_ADMIN_API_KEY` | admin API | Minimum 32 characters; separate platform administrator secret for `/admin/companies`. Never stored in `api_credentials`; unset/short fails closed with `503`. |
+| `CREDENTIAL_DEFAULT_TTL_DAYS` | no | Default `365` (range 1–3650); default expiration for newly issued credentials. |
+| `CREDENTIAL_ALLOW_NON_EXPIRING` | no | Default `false`; non-expiring credentials require BOTH this server opt-in and an explicit request `non_expiring=true`. |
+| `CREDENTIAL_LAST_USED_UPDATE_INTERVAL_SECONDS` | no | Default `300` (range 0–86400); throttles `last_used_at` writes; `0` updates every request. |
+| `CREDENTIAL_ROTATION_GRACE_MINUTES` | no | Default `15` (range 1–1440); default grace window for grace-mode rotation. |
 
 \* Either `DATABASE_URL` must be set or `POSTGRES_PASSWORD` must be set so the
 URL can be derived. `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD`
-(and `CREDENTIAL_HMAC_SECRET` for bootstrap) are required for a complete local
-setup.
+(plus `CREDENTIAL_HMAC_SECRET`, and `PLATFORM_ADMIN_API_KEY` for the admin API)
+are required for a complete local setup.
 
 Settings are cached with `lru_cache`; restart a process after changing `.env`.
-`SecretStr` and `repr=False` keep password fields out of settings reprs, and
-scripts never print connection URLs.
+`SecretStr` and `repr=False` keep password, HMAC, admin-key, DB-URL, and API-key
+fields out of settings/result reprs, and scripts never print connection URLs.
+
+## Stage 2 architecture and authentication
+
+### API key format and storage
+
+- Format: `synq_<key_id>.<secret>`, where `key_id` is a lowercase UUID and
+  `secret` is `secrets.token_urlsafe(32)` (256 random bits, 43 URL-safe chars).
+- Only `key_id` (UUID) and a raw 32-byte `HMAC-SHA256(key=CREDENTIAL_HMAC_SECRET,
+  message=complete_api_key)` in `api_credentials.credential_hash` (`bytea`) are
+  stored. There is no plaintext column. A DB CHECK requires exactly 32 bytes.
+- Verification uses constant-time `hmac.compare_digest`; a syntactically valid
+  key with an unknown `key_id` performs a dummy HMAC comparison before failing.
+- Malformed tokens, unknown `key_id`, wrong secret, expired/revoked credential,
+  and inactive identity all return the same `401` body
+  `{"detail": "Authentication failed."}` with `WWW-Authenticate: Bearer`.
+  Responses never reveal which check failed or whether the key ID exists.
+- New plaintext keys are returned/printed exactly once: in the provisioning
+  response, CLI `provision`/`rotate` output, or seed output under a `SENSITIVE`
+  banner. They are never written to DB, logs, or repository files, and result
+  dataclasses suppress them from `repr`.
+- An authentication request resolves the principal solely from the database
+  join of `api_credentials` → `identities`:
+  `AuthenticatedPrincipal(identity_id, company_id, identity_type, role, credential_id)`.
+  Request bodies/query parameters/headers cannot override company, identity
+  type, or role.
+- `last_used_at` tracking writes are throttled by
+  `CREDENTIAL_LAST_USED_UPDATE_INTERVAL_SECONDS` and committed before endpoint
+  work begins. Failed authentication never updates it.
+
+### Request authentication flow
+
+```text
+Authorization: Bearer synq_<key_id>.<secret>
+        │
+        ▼
+extract_bearer_token()  ── missing/malformed ──► 401 generic
+        │
+        ▼
+parse_api_key()         ── malformed ──────────► 401 generic
+        │
+        ▼
+SELECT api_credentials JOIN identities WHERE key_id = :key_id
+        │ unknown → dummy HMAC compare ────────► 401 generic
+        ▼
+HMAC-SHA256(raw key, CREDENTIAL_HMAC_SECRET) compare_digest
+        │ mismatch ────────────────────────────► 401 generic
+        ▼
+revoked_at IS NULL? expires_at > now? identity.is_active?
+        │ any failure ─────────────────────────► 401 generic
+        ▼
+throttled last_used_at update + commit
+        │
+        ▼
+AuthenticatedPrincipal ──► authorization dependency (403 or allow)
+```
+
+### Authorization dependencies (`app/auth/permissions.py`)
+
+| Dependency | Policy |
+| --- | --- |
+| `get_current_principal()` | Authenticated company principal, any active type/role. Returns `401` generic when unauthenticated. |
+| `require_feed_identity()` | Only `identity_type == "feed"` and `role IS NULL`. Intended for `POST /events`. |
+| `require_reader_identity()` | Only `identity_type == "reader"` with role `operations` or `finance`. Intended for `POST /answers`. |
+| `require_platform_admin()` | Separate platform administrator secret only; never authenticates company credentials. |
+
+An authenticated identity lacking permission receives `403`
+`{"detail": "Insufficient permissions."}`; an unauthenticated request receives
+`401` generic first. Stage 2 does **not** implement `POST /events` or
+`POST /answers` business logic. Isolated test-only routes
+(`tests/fixtures/stage2.py`) prove the matrix:
+
+| Caller | `POST /events` (`require_feed_identity`) | `POST /answers` (`require_reader_identity`) |
+| --- | --- | --- |
+| `feed` identity (`role=NULL`) | allowed | `403` |
+| `reader` (`role=operations`) | `403` | allowed |
+| `reader` (`role=finance`) | `403` | allowed |
+| missing/invalid/expired/revoked/inactive | `401` generic | `401` generic |
+
+### Platform administrator authentication
+
+- `X-Platform-Admin-Key: <PLATFORM_ADMIN_API_KEY>` is the preferred header.
+  `Authorization: Bearer <PLATFORM_ADMIN_API_KEY>` is also accepted for operator
+  convenience on admin routes.
+- The configured key must be at least 32 characters. It is compared with
+  constant-time `hmac.compare_digest`. Missing/short configuration fails closed
+  with `503` `{"detail": "Platform administration is not configured."}`.
+- Missing or incorrect admin headers return `401`
+  `{"detail": "Platform administrator authentication failed."}`.
+- Company API keys in `Authorization: Bearer synq_...` are never checked
+  against company credentials on admin routes, so they cannot call the admin
+  API. The platform admin key is never stored in `api_credentials` and cannot
+  authenticate as a company identity, even if it happens to look like a
+  `synq_...` key.
+
+## Company provisioning service and admin API
+
+`app/services/company_provisioning.py` is the single transactional provisioning
+implementation shared by the admin API, the CLI, and the seed script. It
+creates, in one transaction:
+
+1. A `companies` row with caller-supplied `name` and unique `slug`.
+2. A `feed` identity, `role=NULL`, default name `<Company> Feed`.
+3. An `operations` `reader` identity, default name `<Company> Operations`.
+4. A `finance` `reader` identity, default name `<Company> Finance`.
+5. One initial credential per identity, with the same resolved expiration.
+
+Identity types and roles are hard-coded (`feed`/NULL, `reader`/operations,
+`reader`/finance). Callers may customize the company name/slug and the three
+identity display names, but there is no request field for arbitrary identity
+types, roles, or privileged flags (`extra="forbid"` rejects them with `422`).
+Any failure rolls back the whole transaction; duplicate slugs (including races
+caught by `uq_companies_slug`) raise a conflict and never rotate or replace
+existing credentials.
+
+### Protected endpoint: `POST /admin/companies`
+
+Request (strict JSON; unknown fields rejected):
+
+```http
+POST /admin/companies HTTP/1.1
+Host: localhost:8000
+X-Platform-Admin-Key: <PLATFORM_ADMIN_API_KEY>
+Content-Type: application/json
+
+{
+  "name": "Acme Manufacturing",
+  "slug": "acme-manufacturing"
+}
+```
+
+Optional fields: `feed_identity_name`, `operations_identity_name`,
+`finance_identity_name`, `credential_expires_at` (timezone-aware ISO-8601
+future timestamp), and `non_expiring` (boolean, default `false`; requires
+`CREDENTIAL_ALLOW_NON_EXPIRING=true` and cannot be combined with
+`credential_expires_at`).
+
+Example response (`201 Created`; schema exists only in this one-time response
+and contains no `credential_hash` field):
+
+```json
+{
+  "company_id": "<uuid>",
+  "company_name": "Acme Manufacturing",
+  "company_slug": "acme-manufacturing",
+  "identities": [
+    {
+      "identity_id": "<uuid>",
+      "identity_name": "Acme Manufacturing Feed",
+      "identity_type": "feed",
+      "role": null,
+      "credential_id": "<uuid>",
+      "key_id": "<uuid>",
+      "expires_at": "2027-12-16T00:00:00Z",
+      "api_key": "synq_<uuid>.<43-char-secret>"
+    },
+    {
+      "identity_id": "<uuid>",
+      "identity_name": "Acme Manufacturing Operations",
+      "identity_type": "reader",
+      "role": "operations",
+      "credential_id": "<uuid>",
+      "key_id": "<uuid>",
+      "expires_at": "2027-12-16T00:00:00Z",
+      "api_key": "synq_<uuid>.<43-char-secret>"
+    },
+    {
+      "identity_id": "<uuid>",
+      "identity_name": "Acme Manufacturing Finance",
+      "identity_type": "reader",
+      "role": "finance",
+      "credential_id": "<uuid>",
+      "key_id": "<uuid>",
+      "expires_at": "2027-12-16T00:00:00Z",
+      "api_key": "synq_<uuid>.<43-char-secret>"
+    }
+  ]
+}
+```
+
+Status codes:
+
+| Status | Meaning |
+| --- | --- |
+| `201` | Company, three identities, and three one-time credentials created. |
+| `401` | Missing/wrong platform admin key or company key used. |
+| `400` | Server-policy/credential expiration error in the service, e.g. `non_expiring=true` while server opt-in is disabled, or an expiration that becomes invalid before persistence. |
+| `409` | Company slug already exists; no rows changed, no credentials rotated. |
+| `422` | Malformed body, invalid slug/name, unknown/privilege fields, naive/past `credential_expires_at`, conflicting `non_expiring` + expiration. |
+| `503` | `PLATFORM_ADMIN_API_KEY` (or HMAC secret) is not configured; fails closed. |
+
+## Credential expiration, rotation, and revocation
+
+`app/services/credential_service.py` provides the lifecycle operations.
+
+### Expiration
+
+- New credentials expire by default at `now + CREDENTIAL_DEFAULT_TTL_DAYS`
+  (default 365 days).
+- Callers may request an explicit UTC-aware future `expires_at`; naive, past,
+  or equal-to-now values are rejected. Stored timestamps are normalized to UTC.
+- Non-expiring credentials (`expires_at IS NULL`) require **both** server
+  configuration `CREDENTIAL_ALLOW_NON_EXPIRING=true` and explicit request
+  `non_expiring=true`. They cannot be combined with an explicit `expires_at`.
+- Requests never silently extend an existing expiration; each newly issued
+  credential gets its own expiration.
+- Authentication rejects expired credentials (`expires_at <= now`), independent
+  of revocation. Revocation is independent of expiration.
+
+### Rotation (`rotate_credential`)
+
+Both modes run in one transaction; the new credential is issued and flushed
+before the previous credential is modified, so any failure rolls back both.
+The rotation result returns the new plaintext key once and only safe metadata
+for the previous credential (never its plaintext or hash).
+
+| Mode | Behavior |
+| --- | --- |
+| `grace` (default; `CREDENTIAL_ROTATION_GRACE_MINUTES=15`) | Generate Key B; keep Key A valid during grace by setting Key A `expires_at = min(existing_expires_at, now + grace_deadline)` (or exactly the grace deadline if Key A had no expiration). An already-earlier expiration is never extended. After the deadline Key A fails authentication; Key B remains active. |
+| `manual` | Generate Key B and leave Key A completely untouched (still active) until an operator explicitly revokes it or it expires. |
+
+- `rotate_credential` targets the identity's most recent active credential
+  (not revoked and `expires_at > now`); if none exists it raises
+  `NoActiveCredentialError` without changing rows.
+- Explicit expiration or non-expiring policy applies to the new credential;
+  invalid options fail before any change.
+- Grace rotation never revokes Key A early; it only caps/keeps its expiration.
+
+### Revocation and metadata
+
+- `revoke_credential(credential_id)` sets `revoked_at` and is idempotent
+  (a second call preserves the original timestamp). Revoked keys fail
+  authentication immediately.
+- `list_credentials(identity_id)` and `inspect_company(company_slug|company_id)`
+  return metadata only (`credential_id`, `key_id`, timestamps) with no plaintext
+  or hash fields. Multiple active credentials can exist during manual rotation,
+  and any operator can revoke either one explicitly.
+
+## Administrative CLI
+
+`python -m app.cli.credentials` uses the same settings, session factory,
+provisioning service, and credential service as the API. New API keys are
+printed once under a `SENSITIVE` banner; inspection/listing/revocation commands
+never print keys or hashes.
+
+```powershell
+# Provision a company + identities + initial credentials
+.\.venv\Scripts\python.exe -m app.cli.credentials provision `
+  --name "Acme Manufacturing" --slug acme-manufacturing
+
+# Custom identity names and optional expiration/non-expiring policy
+.\.venv\Scripts\python.exe -m app.cli.credentials provision `
+  --name "Acme Manufacturing" --slug acme-manufacturing `
+  --feed-identity-name "Ingest Gateway" `
+  --operations-identity-name "Operations Team" `
+  --finance-identity-name "Finance Team" `
+  --expires-at "2027-06-01T00:00:00Z"
+
+# Rotate the identity's latest active credential (grace is default; 15m)
+.\.venv\Scripts\python.exe -m app.cli.credentials rotate `
+  --identity-id <identity-uuid> --mode grace --grace-minutes 15
+
+# Manual rotation: old key stays active until explicitly revoked
+.\.venv\Scripts\python.exe -m app.cli.credentials rotate `
+  --identity-id <identity-uuid> --mode manual
+
+# Revoke a specific credential immediately (idempotent)
+.\.venv\Scripts\python.exe -m app.cli.credentials revoke `
+  --credential-id <credential-uuid>
+
+# Inspect company, identity, and credential metadata (no secrets)
+.\.venv\Scripts\python.exe -m app.cli.credentials inspect `
+  --company-slug acme-manufacturing
+# or: inspect --company-id <company-uuid>
+
+# List credential metadata for one identity (no secrets)
+.\.venv\Scripts\python.exe -m app.cli.credentials list-credentials `
+  --identity-id <identity-uuid>
+```
+
+CLI exit code is `0` on success and `1` on expected validation, conflict, or
+not-found errors printed to stderr without secret material.
+
+## Seed data (`scripts/seed_data.py`)
+
+The dedicated Stage 2 seed script is separate from the Stage 1 bootstrap and
+uses the shared provisioning service:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.seed_data
+```
+
+- **Environment-restricted:** allowed only when `APP_ENV` (case-insensitive,
+  trimmed) is `development`, `local`, `test`, or `testing`. Production,
+  staging, typos, and empty values fail closed with exit code `1` before any
+  database work. Nothing auto-seeds production.
+- **Deterministic records:** one company `Synq Demo` (slug `synq-demo`) with
+  identities `Synq Demo Feed` (`feed`, `role=NULL`),
+  `Synq Demo Operations` (`reader`, `operations`), and `Synq Demo Finance`
+  (`reader`, `finance`), each with one initial credential.
+- **First run:** provisions the company atomically, verifies company and
+  identity types/roles and active credentials, and prints the three new keys
+  once under a `SENSITIVE` banner. Stored values are HMAC hashes, never
+  plaintext.
+- **Repeated runs:** verify the existing company/identities/active credentials
+  and create no rows, no extra credentials, no rotations, and no keys to print.
+  Existing credentials (even expired or revoked) are never modified or
+  replaced; existing keys cannot be recovered or redisplayed.
+- **Verification failure:** if expected identities are missing/inactive or an
+  identity has no active credential, the script fails with an actionable error
+  and makes no changes (it never silently rotates to "fix" data).
+- The Stage 1 `scripts/bootstrap.py` remains for the Alder/Birch demo data and
+  now uses the same shared credential generator (dot-format keys).
 
 ## Docker configuration
 
@@ -332,10 +690,11 @@ Caveats:
   runs `python -m scripts.db_healthcheck --wait 30`). Compose currently defines
   only the PostgreSQL service; wiring an app service is a later stage.
 
-## Bootstrap and credential handling
+## Stage 1 bootstrap script (`scripts/bootstrap.py`)
 
-`python -m scripts.bootstrap` runs in a single transaction and writes demo
-records for Alder and Birch:
+The original Stage 1 `python -m scripts.bootstrap` remains available for local
+development and the Stage 1 tests. It runs in a single transaction and writes
+Alder/Birch demo records:
 
 - Companies: `Alder` (`alder`), `Birch` (`birch`).
 - Six identities: one `feed` per company plus `finance` and `operations`
@@ -352,17 +711,17 @@ Idempotency and safety guarantees:
 - Existing credentials are never rotated, replaced, un-revoked, or extended,
   even if expired or revoked. An identity with any credential row is skipped.
 - Uses `INSERT ... ON CONFLICT DO NOTHING` for companies/identities and locks
-  each identity row before checking for credentials, so concurrent bootstrap
-  runs cannot both issue a credential for the same identity.
+  each identity row before checking for credentials, so concurrent runs cannot
+  both issue a credential for the same identity.
 - Fails fast with an actionable message if migrations have not been applied or
   if `CREDENTIAL_HMAC_SECRET` is missing/short.
 - If any step fails, the transaction rolls back; newly issued keys from the
   failed run are not valid.
 
-Credential format and storage:
+Credential format and storage (shared with Stage 2):
 
-- Key format: `synq_<uuid key_id>_<url-safe random secret>` (32 random bytes
-  encoded with `secrets.token_urlsafe`).
+- Key format: `synq_<uuid key_id>.<url-safe random secret>` (32 random bytes
+  encoded with `secrets.token_urlsafe`, 43 chars).
 - Stored hash: raw 32-byte `HMAC-SHA256(key=CREDENTIAL_HMAC_SECRET,
   message=full_api_key)` in `api_credentials.credential_hash` (`bytea`), with
   a DB CHECK requiring exactly 32 bytes.
@@ -370,11 +729,14 @@ Credential format and storage:
   They are never written to the database, files, or logs by this repository and
   cannot be recovered from the stored hash. Credential dataclasses/result
   objects suppress keys from `repr`.
-- If the one-time output is lost, reset the development volume
-  (`docker compose down -v`) and bootstrap again; there is no recovery path.
-- Verification/authentication (including constant-time `hmac.compare_digest`
-  checks), rotation APIs, and rate limiting are Stage 2+ work and are not
-  implemented here.
+- If the one-time output is lost, reset the disposable development volume
+  (`docker compose down -v`) or provision/rotate a new credential; there is no
+  recovery path.
+- Stage 2 authentication verifies these keys with constant-time comparisons.
+  Any credentials created before Stage 2 with the legacy
+  `synq_<key_id>_<secret>` underscore format do not parse under the Stage 2
+  format; provision new Stage 2 credentials for a local database that predates
+  Stage 2 rather than expecting those old keys to authenticate.
 
 ## Health check script
 
@@ -425,14 +787,21 @@ Or by suite (directory-based markers are added automatically):
 .\.venv\Scripts\python.exe -m pytest -m concurrency -q
 ```
 
-Last full local run against real PostgreSQL 16.4: **205 passed** in a fresh run
-(0 failed, 0 skipped):
+Last full local run against real PostgreSQL 16.4 (Stage 1 + Stage 2):
+**285 passed** in a fresh run (0 failed, 0 skipped, 0 deselected in the full
+run):
 
 | Suite | Tests | Focus |
 | --- | --- | --- |
-| `tests/unit` | 82 | Settings/URL validation and secret guards, credential format/HMAC derivation, ORM `validate()` and `before_flush` behaviour |
-| `tests/integration` | 116 | Connectivity/isolation, upgrade from empty DB, downgrade+re-upgrade, no Alembic drift, catalog constraints/types/indexes, deferred trigger metadata, company/identity/credential/document/revision/event constraints, JSONB equality, transaction rollback, bootstrap idempotency/credential preservation/one-time output, healthcheck functions |
+| `tests/unit` | 122 | Settings/URL validation and secret guards, credential format/HMAC derivation, bearer extraction, Stage 2 schema/expiry policy, constant-time helpers, ORM `validate()` and `before_flush` behaviour |
+| `tests/integration` | 156 | All Stage 1 DB/migration/constraint/bootstrap/healthcheck suites plus Stage 2 real-PostgreSQL authentication, permission matrix, platform-admin protection, provisioning API/rollback/duplicates/CLI sharing, expiration/grace/manual rotation/revocation, CLI lifecycle/output security, seed idempotency/environment restrictions, and two-company isolation |
 | `tests/concurrency` | 7 | Concurrent document creation (`ON CONFLICT` convergence and plain unique-violation loser), concurrent event reservation with observed lock wait, commit winner vs rollback-then-winner, `SELECT ... FOR UPDATE` blocking and `FOR UPDATE NOWAIT` (`55P03`) under commit/rollback |
+
+Stage 2 added 80 tests (40 unit, 40 integration) while all 205 Stage 1 tests
+continue to pass. Stage 2 integration tests use the same disposable
+`synq_test_*` database with fresh Alembic migrations; the test-only `/events`
+and `/answers` probe routes exist only inside tests and implement no Stage 3
+business logic.
 
 Notable database-level cases verified with Core SQL (bypassing ORM
 validation): cross-company document references in events are rejected with
@@ -502,20 +871,31 @@ the event-processing transaction using them. Planned flow per incoming event
 
 ## Out of scope / incomplete acceptance criteria
 
-Stage 1 intentionally stops at the database foundation. The following are not
-implemented and must not be presented as complete:
+Stage 2 stops after authentication, authorization dependencies, credential
+lifecycle, provisioning, CLI, and seed data. The following are intentionally
+not implemented and must not be presented as complete:
 
-- `POST /events` and `POST /answers` HTTP endpoints and request/response
-  schemas.
-- Authentication/authorization middleware, API-key verification
-  (`hmac.compare_digest`), authorization by company/role, and revocation /
-  expiry enforcement at request time.
+- `POST /events` and `POST /answers` production HTTP endpoints, request/response
+  schemas, and their business logic. The authorization dependencies intended
+  for them exist and are proven with isolated test-only routes.
 - Stage 3 event-processing transaction logic itself (idempotent reservation,
   document locking, revision ordering/classification, historical queries,
   supplier search API). The DB constraints and concurrency tests prove the
   primitives only.
 - Database-level enforcement that `latest_revision_id` is the highest revision
   number (documented limitation; Stage 3 row-lock rule).
+- Request rate limiting, login lockout, audit logging, and alerting for
+  credential misuse or admin actions.
+- Admin account management or multi-key admin storage: `PLATFORM_ADMIN_API_KEY`
+  is a single environment secret with no built-in rotation workflow. Rotating
+  it requires updating the environment and restarting the process.
+- Recovery or redisplay of existing plaintext API keys; lost keys must be
+  rotated or revoked and replaced.
+- Dual parsing of legacy Stage 1 underscore-format keys. Stage 2 accepts only
+  `synq_<uuid>.<43-char-secret>`.
+- Authentication on the Stage 1 `scripts/bootstrap.py`, `db_healthcheck.py`, or
+  Alembic commands; they remain operator-local scripts (seed data is
+  environment-restricted, bootstrap is manual and not auto-run).
 - LLM/RAG features, answer generation, Redis, queues/workers, and embeddings.
 - Production deployment hardening: TLS, secret manager, backups, monitoring,
   connection-pool sizing/load testing, CI pipeline, and non-demo users.
@@ -530,16 +910,40 @@ implemented and must not be presented as complete:
   in `.env`; asyncpg/psycopg2 URLs are rejected.
 - **Schema warning / missing tables** — run
   `.\.venv\Scripts\alembic.exe upgrade head`, then re-run the health check with
-  `--require-schema`.
-- **`SchemaNotInitializedError` from bootstrap** — migrations have not been
-  applied to that database.
+  `--require-schema`. No Stage 2 migration is needed; the existing Stage 1
+  schema is already current.
+- **Admin API returns `503 Platform administration is not configured`** — set
+  `PLATFORM_ADMIN_API_KEY` to a value of at least 32 characters in `.env` and
+  restart the process.
+- **Admin API returns `401`** — check `X-Platform-Admin-Key` (preferred) or
+  `Authorization: Bearer <PLATFORM_ADMIN_API_KEY>`. Company API keys are not
+  accepted on admin routes.
+- **Company API call returns generic `401 Authentication failed`** — the key
+  may be missing/malformed, have an unknown key ID, wrong secret, expired,
+  revoked, or belong to an inactive identity. `CREDENTIAL_HMAC_SECRET` must be
+  the same secret used when the credential was issued. Deliberately generic
+  responses do not reveal which condition failed.
+- **`403 Insufficient permissions.`** — the credential is valid but the identity
+  type/role is not allowed for that route (feeds are intended only for
+  `/events`; readers only for `/answers`).
+- **`409 A company with this slug already exists.`** — choose a different slug.
+  Provisioning never rotates or replaces credentials on a duplicate request;
+  use the credential CLI to rotate/revoke explicitly.
+- **`python -m scripts.seed_data` refuses to run** — `APP_ENV` must be one of
+  `development`, `local`, `test`, `testing`. Production/staging are deliberately
+  blocked before any database access.
+- **Seed verification failure (`no active credential`, missing identity)** —
+  the script refuses to modify or rotate existing records. Use the admin CLI
+  `rotate` or `revoke` commands explicitly.
+- **`SchemaNotInitializedError` from bootstrap/seed** — migrations have not
+  been applied to that database.
 - **Connection refused / password authentication failed after changing `.env`**
   — the container may not be healthy yet, or the PostgreSQL role password in
   the existing volume differs from `.env`. For a disposable local volume only,
-  `docker compose down -v` and re-bootstrap.
+  `docker compose down -v` and re-seed/re-bootstrap.
 - **Port 5432 already in use** — set `POSTGRES_PORT` (and the matching port in
   `DATABASE_URL` if you keep it explicit, or remove `DATABASE_URL` so it is
   derived).
 - **Lost demo API keys** — hashes are one-way and the plaintext is not stored.
-  Reset the disposable local volume and bootstrap again; do not rotate
-  automatically on rerun.
+  Reset the disposable local volume and seed again, or explicitly rotate/create
+  a replacement credential; reruns never rotate automatically.

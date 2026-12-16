@@ -65,12 +65,15 @@ def test_repr_never_exposes_passwords_or_secrets() -> None:
         database_url="postgresql+psycopg://user:super-secret-db-pw@localhost:5432/db",
         postgres_password="another-db-pw",
         credential_hmac_secret="hmac-secret-that-is-long-enough-for-tests",
+        platform_admin_api_key="platform-admin-secret-that-is-long-enough",
     )
     rendered = repr(settings)
     assert "super-secret-db-pw" not in rendered
     assert "another-db-pw" not in rendered
     assert "hmac-secret-that-is-long-enough-for-tests" not in rendered
+    assert "platform-admin-secret-that-is-long-enough" not in rendered
     assert "database_url=" not in rendered
+    assert "platform_admin_api_key=" not in rendered
 
 
 def test_hmac_secret_validation() -> None:
@@ -80,3 +83,38 @@ def test_hmac_secret_validation() -> None:
         make_settings(credential_hmac_secret="too-short").require_credential_hmac_secret()
     valid = "x" * 32
     assert make_settings(credential_hmac_secret=valid).require_credential_hmac_secret() == valid
+
+
+def test_platform_admin_key_validation_fails_closed() -> None:
+    with pytest.raises(ValueError, match="PLATFORM_ADMIN_API_KEY must be configured"):
+        make_settings(platform_admin_api_key=None).require_platform_admin_api_key()
+    with pytest.raises(ValueError, match="at least 32"):
+        make_settings(platform_admin_api_key="x" * 31).require_platform_admin_api_key()
+    valid = "x" * 32
+    assert (
+        make_settings(platform_admin_api_key=valid).require_platform_admin_api_key()
+        == valid
+    )
+
+
+def test_stage2_security_defaults_are_fail_closed() -> None:
+    settings = make_settings()
+    assert settings.credential_allow_non_expiring is False
+    assert settings.credential_default_ttl_days == 365
+    assert settings.credential_rotation_grace_minutes == 15
+    assert settings.credential_last_used_update_interval_seconds == 300
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"credential_default_ttl_days": 0},
+        {"credential_last_used_update_interval_seconds": -1},
+        {"credential_rotation_grace_minutes": 0},
+    ],
+)
+def test_invalid_stage2_setting_ranges_are_rejected(
+    overrides: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**overrides)

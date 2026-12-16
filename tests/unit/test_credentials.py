@@ -1,4 +1,4 @@
-"""Credential-generation and HMAC unit tests."""
+"""Credential-generation, parsing, and HMAC unit tests."""
 
 from __future__ import annotations
 
@@ -12,11 +12,14 @@ import pytest
 from app.core.credentials import (
     derive_credential_hash,
     generate_api_credential,
+    parse_api_key,
+    verify_api_key,
 )
 
 SERVER_SECRET = "unit-test-hmac-secret-0123456789abcdef"
 API_KEY_RE = re.compile(
-    r"^synq_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_([A-Za-z0-9_-]{43})$"
+    r"^synq_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+    r"\.([A-Za-z0-9_-]{43})$"
 )
 
 
@@ -79,3 +82,60 @@ def test_weak_or_empty_hmac_secret_is_rejected(bad_secret: str) -> None:
 def test_empty_api_key_is_rejected() -> None:
     with pytest.raises(ValueError, match="must not be empty"):
         derive_credential_hash("", SERVER_SECRET)
+
+
+def test_parse_api_key_round_trips_and_hides_secret_in_repr() -> None:
+    credential = generate_api_credential(SERVER_SECRET)
+    parsed = parse_api_key(credential.api_key)
+    assert parsed is not None
+    assert parsed.key_id == credential.key_id
+    assert parsed.secret == credential.api_key.split(".", maxsplit=1)[1]
+    assert parsed.secret not in repr(parsed)
+    assert str(parsed.key_id) in repr(parsed)
+
+
+def test_parse_api_key_rejects_malformed_tokens() -> None:
+    credential = generate_api_credential(SERVER_SECRET)
+    key_id = credential.api_key.split(".", maxsplit=1)[0].removeprefix("synq_")
+    secret = credential.api_key.split(".", maxsplit=1)[1]
+    malformed = [
+        "",
+        "not-a-key",
+        credential.api_key.replace(".", "_", 1),  # Stage 1 underscore form
+        credential.api_key.upper(),
+        f"synq_{key_id}_not-a-uuid.{secret}",
+        f"{key_id}.{secret}",
+        f"synq_{key_id}.{secret[:-1]}",
+        f"synq_{key_id}.{secret}A",
+        f"synq_{key_id}.{secret}.",
+        f"synq_{key_id}.!{secret[1:]}",
+        f"synq_{key_id}.{secret[:-1]}!",
+        f" synq_{key_id}.{secret}",
+        f"synq_{key_id}.{secret}\n",
+        f"synq_{key_id}..{secret}",
+    ]
+    for token in malformed:
+        assert parse_api_key(token) is None, token
+    assert parse_api_key(None) is None  # type: ignore[arg-type]
+
+
+def test_verify_api_key_accepts_correct_key_and_rejects_tampering() -> None:
+    credential = generate_api_credential(SERVER_SECRET)
+    assert verify_api_key(
+        credential.api_key, credential.credential_hash, SERVER_SECRET
+    )
+    wrong_last_char = (
+        credential.api_key[:-1]
+        + ("A" if credential.api_key[-1] != "A" else "B")
+    )
+    assert not verify_api_key(
+        wrong_last_char, credential.credential_hash, SERVER_SECRET
+    )
+    assert not verify_api_key(
+        credential.api_key, b"\x00" * 32, SERVER_SECRET
+    )
+    assert not verify_api_key(
+        credential.api_key,
+        credential.credential_hash,
+        "different-hmac-secret-0123456789abcdef",
+    )

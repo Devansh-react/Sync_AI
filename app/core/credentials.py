@@ -26,7 +26,7 @@ _UUID_PATTERN = (
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
 _API_KEY_RE = re.compile(
-    rf"^synq_({_UUID_PATTERN})\.([A-Za-z0-9_-]{{{API_KEY_SECRET_LENGTH}}})$"
+    rf"synq_({_UUID_PATTERN})\.([A-Za-z0-9_-]{{{API_KEY_SECRET_LENGTH}}})"
 )
 
 
