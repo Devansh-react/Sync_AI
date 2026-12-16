@@ -11,6 +11,7 @@ from sqlalchemy.engine import URL, make_url
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MIN_HMAC_SECRET_LENGTH = 32
+MIN_PLATFORM_ADMIN_KEY_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -39,6 +40,20 @@ class Settings(BaseSettings):
     postgres_password: SecretStr | None = None
 
     credential_hmac_secret: SecretStr | None = None
+
+    # Platform administration is deliberately separate from company API keys.
+    platform_admin_api_key: SecretStr | None = Field(default=None, repr=False)
+
+    # New credentials expire by default; non-expiring credentials require an
+    # explicit configuration opt-in and an explicit request flag.
+    credential_default_ttl_days: int = Field(default=365, ge=1, le=3650)
+    credential_allow_non_expiring: bool = False
+
+    # Avoid a write on every authenticated request. 0 means update every time.
+    credential_last_used_update_interval_seconds: int = Field(
+        default=300, ge=0, le=86400
+    )
+    credential_rotation_grace_minutes: int = Field(default=15, ge=1, le=1440)
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -92,6 +107,19 @@ class Settings(BaseSettings):
                 f"CREDENTIAL_HMAC_SECRET must be at least {MIN_HMAC_SECRET_LENGTH} characters."
             )
         return secret
+
+    def require_platform_admin_api_key(self) -> str:
+        """Return the platform administrator key or fail closed."""
+
+        if self.platform_admin_api_key is None:
+            raise ValueError("PLATFORM_ADMIN_API_KEY must be configured.")
+        key = self.platform_admin_api_key.get_secret_value()
+        if len(key) < MIN_PLATFORM_ADMIN_KEY_LENGTH:
+            raise ValueError(
+                "PLATFORM_ADMIN_API_KEY must be at least "
+                f"{MIN_PLATFORM_ADMIN_KEY_LENGTH} characters."
+            )
+        return key
 
 
 @lru_cache(maxsize=1)
