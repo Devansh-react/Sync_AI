@@ -1,0 +1,72 @@
+name: Tests
+
+on:
+  push:
+    branches: [main, stage-1, stage-2]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (Python 3.11 + PostgreSQL 16.4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_DB: synq_db
+          POSTGRES_USER: synq_user
+          POSTGRES_PASSWORD: ci-only-postgres-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synq_user -d synq_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    env:
+      APP_NAME: Synq AI
+      APP_ENV: testing
+      DATABASE_URL: postgresql+psycopg://synq_user:ci-only-postgres-password@localhost:5432/synq_db
+      POSTGRES_DB: synq_db
+      POSTGRES_USER: synq_user
+      POSTGRES_PASSWORD: ci-only-postgres-password
+      CREDENTIAL_HMAC_SECRET: ci-only-hmac-secret-0123456789abcdef0123456789
+      PLATFORM_ADMIN_API_KEY: ci-only-platform-admin-key-0123456789abcdef0123456789
+      CREDENTIAL_ALLOW_NON_EXPIRING: "false"
+      CREDENTIAL_DEFAULT_TTL_DAYS: "365"
+      CREDENTIAL_ROTATION_GRACE_MINUTES: "15"
+      CREDENTIAL_LAST_USED_UPDATE_INTERVAL_SECONDS: "300"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip check
+
+      - name: Compile check
+        run: python -m compileall -q app scripts
+
+      - name: Run tests
+        run: python -m pytest -q -ra
