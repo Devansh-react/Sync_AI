@@ -283,9 +283,11 @@ Operational rules:
   and never the runtime role. The staging schema is already at head
   (`0001_initial_schema`); automated migration on deploy is intentionally not
   configured.
-- Pushing to `deployment/staging` triggers a Railway deploy from `Dockerfile`.
-  Roll back by redeploying the previous successful deployment or reverting a
-  commit on that branch; never auto-downgrade the database.
+- The service is connected to `deployment/staging` and builds from
+  `Dockerfile`. After each push verify a Railway deployment was created for the
+  new commit; if none appears, reconnect or trigger the deployment for that
+  branch. Roll back by redeploying the previous successful deployment or
+  reverting a commit on that branch; never auto-downgrade the database.
 - Application logs contain only startup/shutdown and access lines; secrets,
   API keys, connection strings, and request payloads are not logged.
 - Synthetic staging verification uses unique identifiers and is removed
