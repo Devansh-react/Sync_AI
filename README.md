@@ -1,16 +1,21 @@
-# Synq AI — Stage 2 Authentication, Authorization, and Provisioning
+# Synq AI — Stage 3 Event Ingestion
 
-Stage 2 builds on the completed Stage 1 PostgreSQL foundation in `synq-fde`.
-It adds API-key authentication, role/identity authorization dependencies,
-transactional company provisioning, a protected platform-admin API, an
-administrative credential CLI, and environment-restricted seed data. The six
-tenant-aware Stage 1 tables, migration, Docker Compose configuration, and
-real-PostgreSQL tests remain in place; **no Stage 2 schema change or migration
-was required**.
+Stage 3 builds on the completed Stage 1 PostgreSQL foundation and Stage 2 API-key
+authentication in `synq-fde`. It adds the transactional `POST /events` ingestion
+endpoint for feed identities: strict request validation, idempotent event
+reservation, concurrent-safe document creation, per-document row locking,
+revision ordering and conflict detection, withdrawal tombstones, restoration,
+and atomic event finalization. Stage 1 tables/constraints and Stage 2
+authentication, credential lifecycle, provisioning, admin API, CLI, and seed
+data remain in place. **No Stage 3 schema change or migration was required** —
+the Stage 1 schema already provides every needed unique constraint, composite
+foreign key, index, and deferred finalization trigger.
 
-> **Scope:** Stages 1 and 2 only. `POST /events` and `POST /answers` business
-> logic is **not** implemented. Isolated test-only routes exercise the
-> authorization dependencies for the feed/reader permission matrix. See
+> **Scope:** Stages 1, 2, and the Stage 3 `POST /events` endpoint described
+> under [Stage 3 event ingestion API](#stage-3-event-ingestion-api-post-events).
+> `POST /answers`, historical/supplier query APIs, and LLM/RAG features are
+> **not** implemented. Isolated Stage 2 test-only routes continue to exercise
+> the authorization dependencies for the feed/reader permission matrix. See
 > [Out of scope / incomplete acceptance criteria](#out-of-scope--incomplete-acceptance-criteria).
 
 ## Stack and pinned dependencies
@@ -49,9 +54,11 @@ synq-fde/
 │   ├── __init__.py
 │   ├── main.py                   # FastAPI create_app()/app; no DB on import
 │   ├── api/
-│   │   ├── router.py             # includes protected admin router
-│   │   └── admin/
-│   │       └── companies.py      # POST /admin/companies
+│   │   ├── router.py             # includes admin + events routers
+│   │   ├── admin/
+│   │   │   └── companies.py      # POST /admin/companies
+│   │   └── routes/
+│   │       └── events.py         # POST /events (Stage 3)
 │   ├── auth/
 │   │   ├── api_key.py            # Bearer extraction + credential re-exports
 │   │   ├── dependencies.py       # get_current_principal(), per-request session
@@ -79,11 +86,13 @@ synq-fde/
 │   │       └── ingestion_event.py
 │   ├── modules/                  # placeholders only (documents, events)
 │   ├── schemas/
+│   │   ├── events.py             # strict Stage 3 event request/response schemas
 │   │   └── provisioning.py       # strict request/response schemas (no hashes)
 │   └── services/
 │       ├── authentication_service.py  # DB-backed key verification, throttle
 │       ├── credential_service.py      # issue/expire/rotate/revoke/list
-│       └── company_provisioning.py    # shared transactional provisioner
+│       ├── company_provisioning.py    # shared transactional provisioner
+│       └── event_ingestion_service.py # Stage 3 transaction, locking, revisions
 ├── docker/
 │   └── postgres/
 │       └── init/
@@ -104,10 +113,11 @@ synq-fde/
     ├── fixtures/
     │   ├── database.py           # synq_test_<12 hex> create/drop + Alembic helpers
     │   ├── data.py               # Core row factories/inserts/error assertions
-    │   └── stage2.py             # Stage 2 test app/settings/provisioning helpers
+    │   ├── stage2.py             # Stage 2 test app/settings/provisioning helpers
+    │   └── stage3.py             # Stage 3 ingestion test helpers/failure triggers
     ├── unit/                     # config, credentials, security, schemas, ORM
-    ├── integration/              # Stage 1 DB suites + Stage 2 auth/API/CLI/seed
-    └── concurrency/              # real multi-connection lock/race tests
+    ├── integration/              # Stage 1 DB + Stage 2 auth/API + Stage 3 events
+    └── concurrency/              # real multi-connection lock/race tests (Stages 1 & 3)
 ```
 
 ## Database schema
@@ -174,8 +184,9 @@ trigger function before dropping either table.
 
 **Important limitation:** PostgreSQL enforces that the latest pointer belongs
 to the same document, but it does not enforce that it points to the highest
-revision number. Monotonic pointer updates are a Stage 3 transactional
-responsibility (see below).
+revision number. Monotonic pointer updates are enforced by the Stage 3
+transactional row-lock rule (see
+[Revision ordering](#revision-ordering-withdrawals-and-restoration)).
 
 ### CHECK constraints (all enforced by PostgreSQL)
 
@@ -259,6 +270,12 @@ needs (`companies`, `identities`, `api_credentials.key_id`, 32-byte
 column, or migration was added or changed, and `alembic check` still reports
 no drift.
 
+**Stage 3:** the same is true for event ingestion. `ingestion_events`,
+`documents`, and `document_revisions` already provide the unique keys, composite
+foreign keys, field CHECK constraints, indexes, and deferred finalization
+trigger that `POST /events` needs. No table, column, or migration was added or
+changed, and `alembic check` still reports no drift.
+
 ## Quick start
 
 Prerequisites: Python 3.11+, Docker Desktop/Engine with Compose v2, and an
@@ -291,8 +308,11 @@ docker compose ps
 .\.venv\Scripts\python.exe -m scripts.seed_data
 # Optional legacy Stage 1 demo seed (Alder/Birch): .\.venv\Scripts\python.exe -m scripts.bootstrap
 
-# 6. Optional: serve the protected admin API locally
+# 6. Optional: serve the API locally (admin + Stage 3 event ingestion)
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
+
+# 7. With a feed API key from provisioning/rotation, POST /events
+#    (see "Stage 3 event ingestion API" below for request/response examples).
 ```
 
 `scripts.seed_data` and `scripts.bootstrap` are manual steps and never run
@@ -388,15 +408,17 @@ AuthenticatedPrincipal ──► authorization dependency (403 or allow)
 | Dependency | Policy |
 | --- | --- |
 | `get_current_principal()` | Authenticated company principal, any active type/role. Returns `401` generic when unauthenticated. |
-| `require_feed_identity()` | Only `identity_type == "feed"` and `role IS NULL`. Intended for `POST /events`. |
-| `require_reader_identity()` | Only `identity_type == "reader"` with role `operations` or `finance`. Intended for `POST /answers`. |
+| `require_feed_identity()` | Only `identity_type == "feed"` and `role IS NULL`. Used by production `POST /events`. |
+| `require_reader_identity()` | Only `identity_type == "reader"` with role `operations` or `finance`. Reserved for the not-yet-implemented `POST /answers`. |
 | `require_platform_admin()` | Separate platform administrator secret only; never authenticates company credentials. |
 
 An authenticated identity lacking permission receives `403`
 `{"detail": "Insufficient permissions."}`; an unauthenticated request receives
-`401` generic first. Stage 2 does **not** implement `POST /events` or
-`POST /answers` business logic. Isolated test-only routes
-(`tests/fixtures/stage2.py`) prove the matrix:
+`401` generic first. Stage 3's production `POST /events` route now uses
+`require_feed_identity`; `POST /answers` remains out of scope. Stage 2 proved
+the matrix with isolated test-only routes (`tests/fixtures/stage2.py`), which
+still exist only in tests and do not conflict with the production `/events`
+route:
 
 | Caller | `POST /events` (`require_feed_identity`) | `POST /answers` (`require_reader_identity`) |
 | --- | --- | --- |
@@ -793,21 +815,24 @@ Or by suite (directory-based markers are added automatically):
 .\.venv\Scripts\python.exe -m pytest -m concurrency -q
 ```
 
-Last full local run against real PostgreSQL 16.4 (Stage 1 + Stage 2):
-**285 passed** in a fresh run (0 failed, 0 skipped, 0 deselected in the full
+Last full local run against real PostgreSQL 16.4 (Stages 1 + 2 + 3):
+**411 passed** in a fresh run (0 failed, 0 skipped, 0 deselected in the full
 run):
 
 | Suite | Tests | Focus |
 | --- | --- | --- |
-| `tests/unit` | 122 | Settings/URL validation and secret guards, credential format/HMAC derivation, bearer extraction, Stage 2 schema/expiry policy, constant-time helpers, ORM `validate()` and `before_flush` behaviour |
-| `tests/integration` | 156 | All Stage 1 DB/migration/constraint/bootstrap/healthcheck suites plus Stage 2 real-PostgreSQL authentication, permission matrix, platform-admin protection, provisioning API/rollback/duplicates/CLI sharing, expiration/grace/manual rotation/revocation, CLI lifecycle/output security, seed idempotency/environment restrictions, and two-company isolation |
-| `tests/concurrency` | 7 | Concurrent document creation (`ON CONFLICT` convergence and plain unique-violation loser), concurrent event reservation with observed lock wait, commit winner vs rollback-then-winner, `SELECT ... FOR UPDATE` blocking and `FOR UPDATE NOWAIT` (`55P03`) under commit/rollback |
+| `tests/unit` | 194 | Settings/URL validation and secret guards, credential format/HMAC derivation, bearer extraction, Stage 2 schema/expiry policy, constant-time helpers, ORM `validate()` and `before_flush` behaviour, and Stage 3 event schema strictness, normalization, response contract, and OpenAPI shape |
+| `tests/integration` | 202 | All Stage 1 DB/migration/constraint/bootstrap/healthcheck suites, Stage 2 real-PostgreSQL authentication, permission matrix, platform-admin protection, provisioning API/rollback/duplicates/CLI sharing, expiration/grace/manual rotation/revocation, CLI lifecycle/output security, seed idempotency/environment restrictions, and two-company isolation; plus Stage 3 `POST /events` end-to-end ingestion, idempotent retries (key order and omitted vs explicit-null withdrawal fields), revision ordering/duplicate/conflict/rollback, withdrawal tombstones and restoration, stale-after-withdraw, auth and company isolation, injected-failure atomic rollback at document/revision/pointer/finalization steps, sanitized errors, and OpenAPI |
+| `tests/concurrency` | 15 | Concurrent document creation (`ON CONFLICT` convergence and plain unique-violation loser), concurrent event reservation with observed lock wait, commit winner vs rollback-then-winner, `SELECT ... FOR UPDATE` blocking and `FOR UPDATE NOWAIT` (`55P03`) under commit/rollback; plus Stage 3 real-service races: concurrent initial document creation converging on one document, concurrent higher revisions keeping the pointer monotonic, identical event race yielding one `applied` + one `retry`, same-event different-payload race yielding one winner + one `409`, same-revision different-content race yielding one winner + rolled-back loser, same-revision identical-content race yielding `applied` + `duplicate_revision`, observed wait on the document row lock, and non-blocking ingestion for a different document while another is locked |
 
-Stage 2 added 80 tests (40 unit, 40 integration) while all 205 Stage 1 tests
-continue to pass. Stage 2 integration tests use the same disposable
-`synq_test_*` database with fresh Alembic migrations; the test-only `/events`
-and `/answers` probe routes exist only inside tests and implement no Stage 3
-business logic.
+Stage 3 added 124 tests (71 unit, 45 integration, 8 concurrency). All 287
+pre-existing Stage 1 and Stage 2 tests (123 unit, 157 integration, 7
+concurrency) continue to pass. Both Stage 2 and Stage 3 use the same disposable
+`synq_test_*` database with fresh Alembic migrations; the Stage 2 test-only
+`/events` and `/answers` probe routes exist only inside tests, while the
+production `/events` route is separate and fully implemented in Stage 3.
+Stage 1/2/3 tests require no additional migration; the sole Alembic head remains
+`0001_initial_schema`.
 
 Notable database-level cases verified with Core SQL (bypassing ORM
 validation): cross-company document references in events are rejected with
@@ -818,78 +843,313 @@ field combination is checked, deferred trigger rejects committed `processing`
 rows (with or without document) with `23514`, and reverting a finalized row to
 `processing` cannot commit.
 
-## Stage 3 concurrency and transaction design
+## Stage 3 event ingestion API (`POST /events`)
 
-Stage 1 proves the database primitives and constraints; Stage 3 must implement
-the event-processing transaction using them. Planned flow per incoming event
-(`company_id`, `event_id`, document external ID, `revision`, payload):
+Stage 3 implements the authenticated event-ingestion path in three layers:
 
-1. **Begin one READ COMMITTED transaction** and validate the payload/identity
-   before taking locks.
-2. **Reserve the event idempotently** with
+- `app/api/routes/events.py` — thin `POST /events` route using
+  `require_feed_identity`, mapping expected failures to safe HTTP errors.
+- `app/schemas/events.py` — strict Pydantic request model and four-field
+  response model.
+- `app/services/event_ingestion_service.py` — one READ COMMITTED transaction
+  per event covering reservation, document creation/locking, revision
+  classification/insertion, pointer update, and ledger finalization.
+
+No Stage 3 migration was added; the endpoint uses the existing Stage 1 tables
+and constraints unchanged.
+
+### Authentication and tenancy
+
+- Authenticate with `Authorization: Bearer <feed_api_key>`.
+- Only a `feed` identity (`identity_type = "feed"`, `role IS NULL`) may ingest.
+  A valid `reader` credential (`operations` or `finance`) receives
+  `403 {"detail": "Insufficient permissions."}`.
+- Missing, malformed, unknown, wrong-secret, expired, revoked, or inactive
+  credentials follow Stage 2 behavior: `401 {"detail": "Authentication failed."}`
+  with `WWW-Authenticate: Bearer`, without revealing which condition failed.
+- **Company identity comes exclusively from the authenticated principal**
+  (`principal.company_id`). A `company_id` field in the JSON body is rejected
+  as an unexpected field (`422`); query parameters such as `?company_id=...` are
+  ignored. There is no request field that can select another company.
+
+### Request examples
+
+Upsert (create revision 2 of a document):
+
+```http
+POST /events HTTP/1.1
+Host: localhost:8000
+Authorization: Bearer synq_<key-id>.<secret>
+Content-Type: application/json
+
+{
+  "event_id": "evt-0001",
+  "document_id": "DOC-101",
+  "revision": 2,
+  "operation": "upsert",
+  "supplier": "Kite Bearings",
+  "visibility": "finance",
+  "excerpt": "Payment terms: net 45 days."
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "event_id": "evt-0001",
+  "document_id": "DOC-101",
+  "revision": 2,
+  "status": "applied"
+}
+```
+
+Withdrawal (revision 3 becomes a tombstone; upsert-only fields are omitted or
+may be explicitly `null`):
+
+```http
+POST /events HTTP/1.1
+Host: localhost:8000
+Authorization: Bearer synq_<key-id>.<secret>
+Content-Type: application/json
+
+{
+  "event_id": "evt-0002",
+  "document_id": "DOC-101",
+  "revision": 3,
+  "operation": "withdraw"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "event_id": "evt-0002",
+  "document_id": "DOC-101",
+  "revision": 3,
+  "status": "applied"
+}
+```
+
+Every handled (`200`) response contains exactly `event_id`, `document_id`,
+`revision`, and `status`. Error responses are JSON objects with a `detail` key.
+
+### Request validation
+
+Validation runs before any write; invalid requests return `422` and mutate
+nothing.
+
+| Field | Upsert | Withdraw |
+| --- | --- | --- |
+| `event_id` | Required non-empty string (whitespace trimmed, max 255 characters) | Same |
+| `document_id` | Required non-empty string (whitespace trimmed, max 255 characters) | Same |
+| `revision` | Required strict positive integer (`1..2147483647`); booleans, strings, floats, and `null` are rejected | Same |
+| `operation` | `"upsert"` | `"withdraw"` |
+| `supplier` | Required non-empty string (whitespace trimmed, max 255 characters) | Must be absent or `null` |
+| `visibility` | Required, exactly `"operations"` or `"finance"` | Must be absent or `null` |
+| `excerpt` | Required non-empty string (whitespace trimmed) | Must be absent or `null` |
+
+Unexpected fields—including `company_id` and privilege flags—are rejected
+(`extra="forbid"`). Withdrawals carrying non-null `supplier`, `visibility`, or
+`excerpt` are rejected. Upserts missing or nulling any business field are
+rejected. Validation errors are structured as
+`{"detail": [{"type": ..., "loc": [...], "msg": ...}]}`; the application's
+validation handler strips FastAPI's default echoed `input` values and Pydantic
+documentation URLs.
+
+### Response statuses and 409 conflicts
+
+| HTTP | `status` / body | Meaning |
+| --- | --- | --- |
+| `200` | `applied` | New revision inserted and, because it is newer than the current pointer (or first), `documents.latest_revision_id` advanced to it. |
+| `200` | `stale` | Revision number is lower than the document's current latest revision and unseen before; it is stored in history for lineage with event status `stale`, but the pointer does not move. |
+| `200` | `duplicate_revision` | The exact revision number already exists with identical content (`operation`, `supplier`, `visibility`, `excerpt`). The new event is finalized as `duplicate_revision`; no revision or pointer changes. |
+| `200` | `retry` | Same `(company_id, event_id)` was already finalized with the same normalized payload. Nothing is reprocessed or mutated. |
+| `409` | Event conflict | Same `event_id` exists in this company with a different normalized payload. The new reservation is rolled back; the original event and all data stay unchanged. |
+| `409` | Revision conflict | The revision number already exists for this document with different content (including upsert vs withdraw). The new event reservation is rolled back; neither revision history nor pointer changes. |
+| `422` | Validation error | Strict schema violation; nothing written. |
+| `401` / `403` | Authentication / permission error | Generic Stage 2 errors; nothing written. |
+| `500` | Processing failure | Consistency or database failure; the whole transaction rolls back and `{"detail": "Event processing failed."}` is returned. |
+
+**Conflict precedence:** an already-existing revision is checked by content
+**before** staleness. Therefore an incoming lower revision that matches an
+existing revision returns `duplicate_revision`, and one that differs from an
+existing revision returns `409`—it is never misclassified as `stale`. Only a
+revision number not present in history is classified as `stale` when lower than
+the current pointer.
+
+`409` bodies use fixed safe messages:
+
+```json
+{"detail": "Event ID conflicts with a previously accepted event."}
+```
+
+```json
+{"detail": "Revision 3 conflicts with an existing revision."}
+```
+
+They never contain SQL, URLs, hashes, stack traces, request payload values, or
+cross-company data. A conflicting revision never overwrites an existing
+revision, and a conflicting event never mutates the original event.
+
+### Idempotency and payload normalization
+
+- The `(company_id, event_id)` unique constraint scopes idempotency per company;
+  two companies may independently use the same `event_id` and `document_id`.
+- A new event is reserved with
+  `INSERT ... ON CONFLICT (company_id, event_id) DO NOTHING RETURNING id` with
+  `document_id = NULL` and temporary `status = "processing"`. A concurrent
+  reservation of the same event waits on the unique index until the winner
+  commits or rolls back. If the winner commits, the loser reads the finalized
+  event; if the winner rolls back, the waiter becomes the winner.
+- The stored JSONB payload contains the normalized `event_id`, `document_id`,
+  `revision`, `operation`, `supplier`, `visibility`, and `excerpt`. JSON object
+  key order is irrelevant to equality. Withdrawal fields omitted or explicitly
+  `null` both normalize to `null`, so those forms are the same payload for retry
+  detection.
+- Same event ID + same normalized payload → `200` with `status: "retry"`,
+  without creating a document/revision or changing the pointer. The response
+  keeps the same four fields; it does not expose or alter the original event's
+  stored terminal outcome (`applied`, `stale`, or `duplicate_revision`), which
+  remains visible in the event ledger.
+- Same event ID + different normalized payload → `409`; the original event is
+  never modified.
+- Temporary `processing` state is never committed: finalization sets a terminal
+  status and a non-NULL `document_id` in the same transaction, and the Stage 1
+  deferred trigger independently rejects committing a `processing` row.
+
+### Revision ordering, withdrawals, and restoration
+
+While holding the document's row lock:
+
+1. If `(document_id, revision)` already exists, compare all business fields.
+   Identical → `duplicate_revision`; different → `409`.
+2. Otherwise compare the incoming revision with the current latest revision:
+   - no current revision yet → `applied` (the first revision need not be `1`);
+   - incoming revision greater than current → `applied`;
+   - incoming revision lower than current → `stale`;
+   - equal to current with no matching history row → consistency error (`500`,
+     rolled back) rather than silent overwrite.
+3. Insert the immutable `document_revisions` row for every handled new revision
+   (including stale ones), and advance `documents.latest_revision_id` only for
+   `applied` events. The pointer never moves backwards; stale, duplicate, and
+   retry outcomes never move it.
+4. Finalize the event row's terminal status and non-NULL `document_id` in the
+   same transaction.
+
+**Withdrawals** are ordinary revisions with `operation = "withdraw"` and `NULL`
+`supplier`, `visibility`, and `excerpt`—tombstones, not deletes:
+
+- A withdrawal newer than the current pointer is `applied` and becomes the
+  latest revision.
+- A newer upsert after a withdrawal is `applied` and **restores** the document
+  by advancing the pointer to the new upsert revision while keeping the prior
+  withdrawal in history.
+- A stale upsert arriving after a withdrawal is stored with event status
+  `stale` but never moves the pointer or restores the document.
+- A stale withdrawal is likewise stored as `stale` without moving the pointer.
+- Events, documents, and revisions are never deleted; history is append-only.
+
+### Transaction and concurrency design
+
+Each `POST /events` call runs in exactly one `READ COMMITTED` transaction opened
+by the service via `session.begin()`. Authentication has already committed its
+last-used bookkeeping, so the request session is clean when the endpoint
+starts. No `SERIALIZABLE` isolation, Redis, distributed lock, queue, or global
+lock is used.
+
+Per-event flow:
+
+1. **Validate and normalize** the payload (and the authenticity/company identity
+   before the service is called) before taking locks.
+2. **Reserve the event** with
    `INSERT INTO ingestion_events (..., document_id = NULL, status = 'processing')
    ... ON CONFLICT (company_id, event_id) DO NOTHING RETURNING id`.
-   - Winner: owns an uncommitted reservation and must finalize it before
-     commit. Saving `processing` is allowed; committing it is rejected by the
-     deferred trigger.
-   - Loser (same event arriving concurrently): `INSERT ... ON CONFLICT DO
-     NOTHING` blocks on the winner's unique-index entry until the winner
-     commits or rolls back. If the winner committed, the loser reads the
-     existing event row and returns an idempotent duplicate response without
-     mutating it. If the winner rolled back, the loser inserts its own
-     reservation and becomes the winner. This is exercised with real
-     connections and observed `Lock` waits in `tests/concurrency`.
-3. **Create-or-select the document safely** with
-   `INSERT INTO documents (company_id, external_document_id, ...) ... ON
-   CONFLICT (company_id, external_document_id) DO NOTHING RETURNING id`,
-   falling back to a `SELECT` when no row was returned.
-4. **Serialize per-document processing** with
-   `SELECT ... FROM documents WHERE id = :id FOR UPDATE`. This row lock makes
-   concurrent events for the same document queue behind each other. The
-   pointer check below, revision insert, and pointer update are all protected
-   by this lock. (Stage 1 verifies that this lock blocks other backends until
-   commit/rollback and that `NOWAIT` fails fast with `55P03`.)
-5. **Classify revision ordering** while holding the document lock:
-   compare the incoming revision with the current latest revision and history.
-   - If this revision was already applied (`UNIQUE (document_id, revision)` or
-     latest pointer already at/above it), finalize the event as
-     `duplicate_revision` or `stale` as appropriate without changing history.
-   - Otherwise insert the immutable revision row (`upsert` or `withdraw`; a
-     withdrawal carries NULL supplier/visibility/excerpt) and advance
-     `documents.latest_revision_id` only to the newly inserted revision id.
-   - Pointer updates are monotonic: never move the pointer to an older
-     revision. PostgreSQL cannot express "highest revision" as a constraint, so
-     this transaction rule is the authority.
-6. **Finalize the event row** with `status IN ('applied', 'stale',
-   'duplicate_revision')` and the non-NULL `document_id`, all in the same
-   transaction.
-7. **Commit atomically.** Event reservation/finalization, document creation,
-   revision insert, and pointer update become visible together or not at all.
-   A crash rolls back the reservation, so no committed `processing` row can
-   exist; the deferred trigger independently refuses any commit that forgets
-   to finalize.
-8. **Lock ordering / deadlock avoidance:** always acquire locks in one
-   consistent order (event reservation first, then the single document row),
-   and avoid holding document locks while waiting on unrelated events. Stage 3
-   should set statement/lock timeouts and consider bounded retries for
-   deadlock (`40P01`) / serialization failures if additional lock paths are
-   introduced.
+   - Winner: owns an uncommitted reservation that must be finalized before
+     commit. If the transaction rolls back, the reservation disappears and a
+     waiting retry becomes the winner.
+   - Loser: once the winner commits, reads the existing finalized event and
+     returns `retry` (same payload) or `409` (different payload) without
+     mutation.
+3. **Create or select the document** with
+   `INSERT INTO documents (company_id, external_document_id, ...) ...
+   ON CONFLICT (company_id, external_document_id) DO NOTHING RETURNING id`,
+   falling back to `SELECT` when no row was returned. Simultaneous first
+   events for one document converge on one document row.
+4. **Lock that single document row** with
+   `SELECT ... FROM documents WHERE company_id = :company_id AND
+   external_document_id = :external_id FOR UPDATE`. Concurrent events for the
+   same document queue behind this lock; events for other documents never wait
+   on it.
+5. **Inspect/insert the revision** and classify the outcome as described above.
+6. **Advance the pointer** only for `applied` (flushed before finalization).
+7. **Finalize the event** with a terminal status and non-NULL `document_id`.
+8. **Commit atomically.** Any error or conflict rolls back the reservation,
+   document creation, revision insertion, pointer update, and finalization
+   together. A crash can never leave a committed `processing` event; the
+   deferred trigger enforces the invariant independently.
+
+**Lock ordering and deadlock avoidance:** the consistent order is (1) event
+reservation, (2) document create-or-select, (3) that one document row lock.
+No transaction ever locks a second document or waits on an event after locking
+a document. Deadlocks are not expected in this flow, so no application-level
+retry loop is required; PostgreSQL's unique-index waits and per-document row
+locks provide the serialization.
+
+**Why these primitives:**
+
+- **Unique constraints** (`(company_id, event_id)`,
+  `(company_id, external_document_id)`, `(document_id, revision)`) are the
+  database-authoritative race arbiters. Using `INSERT ... ON CONFLICT DO
+  NOTHING` makes check-and-insert atomic under real concurrency, whereas a
+  preceding `SELECT` would let two transactions both believe they won. They
+  also enforce tenant scoping and prevent duplicate event/doc/revision rows even
+  if application code is bypassed.
+- **The document row lock** (`SELECT ... FOR UPDATE`) protects a read-modify-write
+  across rows: the revision-history check, revision insertion, and
+  `latest_revision_id` pointer update must be one serialized critical section
+  per document. Locking at document granularity keeps unrelated documents
+  concurrent and avoids a global bottleneck, while avoiding the abort/retry
+  behavior of `SERIALIZABLE`. PostgreSQL cannot express "pointer references the
+  highest revision" as a static constraint, so the lock plus transactional rule
+  is what makes pointer updates monotonic.
+- **Composite foreign keys and CHECKs** from Stage 1 guarantee events and
+  revisions cannot reference another company's document and that each
+  operation's field shape is valid at the database level.
+
+### Error handling
+
+- `401` and `403` reuse the generic Stage 2 messages above.
+- `409` conflict messages are fixed strings containing only the conflicting
+  revision number when applicable—never payload content, SQL, URLs, hashes, or
+  cross-company data.
+- `422` responses are sanitized field error objects without echoed input values
+  or Pydantic documentation links.
+- Database and consistency failures return `500 {"detail": "Event processing
+  failed."}` after rollback. The route logs only a generic message and exception
+  class name; SQL statements, bound parameters, payloads, and connection
+  details are never logged or returned. SQLAlchemy engines also use
+  `hide_parameters=True` for exception rendering.
+- An event whose request failed after rollback can be retried safely; an event
+  that committed but whose response was lost returns `retry` on resend without
+  reprocessing.
 
 ## Out of scope / incomplete acceptance criteria
 
-Stage 2 stops after authentication, authorization dependencies, credential
-lifecycle, provisioning, CLI, and seed data. The following are intentionally
-not implemented and must not be presented as complete:
+Stage 3 delivers the `POST /events` ingestion endpoint and its transactional
+processing. The following remain intentionally not implemented and must not be
+presented as complete:
 
-- `POST /events` and `POST /answers` production HTTP endpoints, request/response
-  schemas, and their business logic. The authorization dependencies intended
-  for them exist and are proven with isolated test-only routes.
-- Stage 3 event-processing transaction logic itself (idempotent reservation,
-  document locking, revision ordering/classification, historical queries,
-  supplier search API). The DB constraints and concurrency tests prove the
-  primitives only.
+- `POST /answers` production HTTP endpoint, request/response schemas, and its
+  business logic. `require_reader_identity` exists and is proven with isolated
+  test-only routes.
+- Historical document/revision query APIs, event-ledger browsing APIs, and
+  supplier search APIs. Events and revisions are persisted for future read-side
+  features, but no read endpoints exist yet.
 - Database-level enforcement that `latest_revision_id` is the highest revision
-  number (documented limitation; Stage 3 row-lock rule).
+  number (documented limitation; maintained transactionally by Stage 3 under
+  the per-document row lock).
 - Request rate limiting, login lockout, audit logging, and alerting for
   credential misuse or admin actions.
 - Admin account management or multi-key admin storage: `PLATFORM_ADMIN_API_KEY`
@@ -905,8 +1165,9 @@ not implemented and must not be presented as complete:
 - LLM/RAG features, answer generation, Redis, queues/workers, and embeddings.
 - Production deployment hardening: TLS, secret manager, backups, monitoring,
   connection-pool sizing/load testing, CI pipeline, and non-demo users.
-- GitHub remote/push: local Git repository only, pending a user-provided
-  repository URL and private/public choice.
+- Git operations for the Stage 3 working tree: committing, pushing, or opening
+  a pull request requires explicit authorization and is not part of the Stage 3
+  delivery.
 
 ## Troubleshooting
 
@@ -916,8 +1177,8 @@ not implemented and must not be presented as complete:
   in `.env`; asyncpg/psycopg2 URLs are rejected.
 - **Schema warning / missing tables** — run
   `.\.venv\Scripts\alembic.exe upgrade head`, then re-run the health check with
-  `--require-schema`. No Stage 2 migration is needed; the existing Stage 1
-  schema is already current.
+  `--require-schema`. No Stage 2 or Stage 3 migration is needed; the existing
+  Stage 1 schema is already current.
 - **Admin API returns `503 Platform administration is not configured`** — set
   `PLATFORM_ADMIN_API_KEY` to a value of at least 32 characters in `.env` and
   restart the process.
@@ -930,8 +1191,23 @@ not implemented and must not be presented as complete:
   the same secret used when the credential was issued. Deliberately generic
   responses do not reveal which condition failed.
 - **`403 Insufficient permissions.`** — the credential is valid but the identity
-  type/role is not allowed for that route (feeds are intended only for
-  `/events`; readers only for `/answers`).
+  type/role is not allowed for that route (feeds are allowed only on
+  `POST /events`; readers are reserved for the not-yet-implemented `/answers`,
+  with that permission matrix proven only by tests).
+- **`POST /events` returns `409`** — either the `event_id` was already accepted
+  for this company with a different normalized payload, or the document
+  revision number already exists with different content. Nothing was changed;
+  reconcile the payload or send a new event/revision. Resending an identical
+  accepted event returns `200` with `status: "retry"`.
+- **`POST /events` returns `422`** — the payload violated strict validation
+  (boolean/zero/negative revision, blank string, invalid visibility, missing
+  upsert fields, non-null withdrawal fields, or an unexpected field such as
+  `company_id`). Inspect `detail[].loc`/`msg` and resend a corrected event;
+  nothing was written.
+- **`POST /events` returns `500 Event processing failed.`** — a database or
+  consistency failure rolled the transaction back; no event, revision, or
+  pointer change committed. Retry is safe; server logs deliberately omit SQL,
+  bound parameters, payloads, and connection details.
 - **`409 A company with this slug already exists.`** — choose a different slug.
   Provisioning never rotates or replaces credentials on a duplicate request;
   use the credential CLI to rotate/revoke explicitly.
