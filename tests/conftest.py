@@ -28,7 +28,9 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
     for item in items:
         path_parts = item.path.parts
-        if "concurrency" in path_parts:
+        if "acceptance" in path_parts:
+            item.add_marker(pytest.mark.acceptance)
+        elif "concurrency" in path_parts:
             item.add_marker(pytest.mark.concurrency)
         elif "integration" in path_parts:
             item.add_marker(pytest.mark.integration)

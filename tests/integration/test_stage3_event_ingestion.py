@@ -1162,7 +1162,7 @@ def test_openapi_document_is_generated_with_events_endpoint(
 
     assert response.status_code == 200
     schema = response.json()
-    assert schema["info"]["version"] == "0.3.0"
+    assert schema["info"]["version"] == "0.4.0"
     assert "/events" in schema["paths"]
     assert "post" in schema["paths"]["/events"]
     assert "409" in schema["paths"]["/events"]["post"]["responses"]

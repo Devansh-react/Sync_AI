@@ -5,13 +5,18 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_db_session
 from app.auth.permissions import require_feed_identity
 from app.auth.principal import AuthenticatedPrincipal
+from app.core.observability import log_database_failure, request_log_context
+from app.db.errors import (
+    SERVICE_UNAVAILABLE_DETAIL,
+    is_database_unavailable_error,
+)
 from app.schemas.events import EventIngestionResponse, EventRequest
 from app.services.event_ingestion_service import (
     EventConflictError,
@@ -50,9 +55,13 @@ router = APIRouter(tags=["events"])
         status.HTTP_500_INTERNAL_SERVER_ERROR: {
             "description": "Event processing failed."
         },
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "description": "PostgreSQL is temporarily unavailable."
+        },
     },
 )
 def ingest_event_endpoint(
+    request: Request,
     payload: EventRequest,
     principal: Annotated[AuthenticatedPrincipal, Depends(require_feed_identity)],
     session: Annotated[Session, Depends(get_db_session)],
@@ -78,16 +87,35 @@ def ingest_event_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from None
-    except EventConsistencyError:
-        logger.error("Event ingestion consistency failure.")
+    except EventConsistencyError as exc:
+        logger.error(
+            "Event ingestion consistency failure.",
+            extra=request_log_context(
+                request,
+                category="event_consistency_error",
+                exc=exc,
+            ),
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Event processing failed.",
         ) from None
     except SQLAlchemyError as exc:
+        if is_database_unavailable_error(exc):
+            log_database_failure(logger, request, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=SERVICE_UNAVAILABLE_DETAIL,
+            ) from None
         # Do not log SQL, bound parameters, payloads, or connection details.
         logger.error(
-            "Event ingestion database failure (%s).", type(exc).__name__
+            "Event ingestion database failure (%s).",
+            type(exc).__name__,
+            extra=request_log_context(
+                request,
+                category="database_error",
+                exc=exc,
+            ),
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

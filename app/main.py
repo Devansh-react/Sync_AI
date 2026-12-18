@@ -1,13 +1,28 @@
-"""FastAPI application entrypoint for Stage 3 event ingestion."""
+"""FastAPI application entrypoint for Stage 4 deterministic answers."""
 
 from __future__ import annotations
+
+import logging
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.router import api_router
 from app.core.config import get_settings
+from app.core.observability import (
+    RequestIdMiddleware,
+    log_database_failure,
+    request_log_context,
+)
+from app.db.errors import (
+    SERVICE_UNAVAILABLE_DETAIL,
+    is_database_unavailable_error,
+)
+
+logger = logging.getLogger(__name__)
+_INTERNAL_SERVER_ERROR_DETAIL = "Internal server error."
 
 
 def _validation_error_detail(
@@ -30,14 +45,14 @@ def create_app() -> FastAPI:
 
     application = FastAPI(
         title="Synq AI API",
-        version="0.3.0",
+        version="0.4.0",
         description=(
-            "Stage 3: authenticated, idempotent supplier event ingestion with "
-            "per-document locking, revision conflict detection, and atomic "
-            "ledger finalization. Stage 2 authentication and provisioning "
-            "remain in place."
+            "Deterministic, evidence-backed supplier payment-term answers over "
+            "authenticated, idempotent event ingestion, with process liveness "
+            "and PostgreSQL readiness probes."
         ),
     )
+    application.add_middleware(RequestIdMiddleware)
 
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -47,6 +62,31 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={"detail": _validation_error_detail(exc)},
+        )
+
+    @application.exception_handler(SQLAlchemyError)
+    async def database_exception_handler(
+        request: Request, exc: SQLAlchemyError
+    ) -> JSONResponse:
+        if is_database_unavailable_error(exc):
+            log_database_failure(logger, request, exc)
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": SERVICE_UNAVAILABLE_DETAIL},
+            )
+
+        logger.error(
+            "Unhandled database failure (%s).",
+            type(exc).__name__,
+            extra=request_log_context(
+                request,
+                category="database_error",
+                exc=exc,
+            ),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": _INTERNAL_SERVER_ERROR_DETAIL},
         )
 
     application.include_router(api_router)
