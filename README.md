@@ -1,21 +1,49 @@
-# Synq AI — Stage 3 Event Ingestion
+# Synq AI — Stages 1–5 with Stage 6A Deployment Readiness and Hardening
 
-Stage 3 builds on the completed Stage 1 PostgreSQL foundation and Stage 2 API-key
-authentication in `synq-fde`. It adds the transactional `POST /events` ingestion
-endpoint for feed identities: strict request validation, idempotent event
-reservation, concurrent-safe document creation, per-document row locking,
-revision ordering and conflict detection, withdrawal tombstones, restoration,
-and atomic event finalization. Stage 1 tables/constraints and Stage 2
-authentication, credential lifecycle, provisioning, admin API, CLI, and seed
-data remain in place. **No Stage 3 schema change or migration was required** —
-the Stage 1 schema already provides every needed unique constraint, composite
-foreign key, index, and deferred finalization trigger.
+Stage 4 builds on the completed Stage 1 PostgreSQL foundation, Stage 2 API-key
+authentication, and Stage 3 transactional event ingestion in `synq-fde`. It adds
+the read-only `POST /answers` endpoint for authenticated `operations` and
+`finance` reader identities: strict request/response validation, company- and
+role-scoped retrieval from each document's latest revision pointer, exact
+payment-term line extraction, deterministic conflict resolution, and
+evidence-backed citations over one consistent PostgreSQL snapshot. Stage 1
+tables/constraints, Stage 2 authentication/lifecycle/provisioning/CLI/seed data,
+and Stage 3 ingestion remain in place. **No Stage 4 schema change or migration
+was required** — the existing schema, composite foreign keys, and
+`idx_revisions_supplier_normalized` expression index already support the answer
+query. Answers are deterministic rule-based results, not LLM output.
 
-> **Scope:** Stages 1, 2, and the Stage 3 `POST /events` endpoint described
-> under [Stage 3 event ingestion API](#stage-3-event-ingestion-api-post-events).
-> `POST /answers`, historical/supplier query APIs, and LLM/RAG features are
-> **not** implemented. Isolated Stage 2 test-only routes continue to exercise
-> the authorization dependencies for the feed/reader permission matrix. See
+Stage 5 verification adds **no product features or schema changes**. It adds a
+real-HTTP acceptance suite in `tests/acceptance/` (actual Uvicorn process +
+disposable PostgreSQL + real HTTP, including controlled PostgreSQL lock
+barriers), local containerized staging-like deployment verification, and
+deployment documentation in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Remote
+staging deployment remains **blocked/not executed** because the repository has
+no staging target or deployment credentials and no paid infrastructure was
+authorized; see the deployment document and
+[Stage 5 acceptance and deployment verification](#stage-5-acceptance-and-deployment-verification).
+
+Stage 6A deployment readiness and hardening adds **no product features or schema
+changes**. It changes the image's default startup from a one-shot health check
+to the long-lived Uvicorn service (`app.main:app`, `0.0.0.0`,
+`PORT` configurable with default `8000`) as the existing non-root `synq` user,
+adds unauthenticated `GET /health/live` and `GET /health/ready` probes, maps
+expected PostgreSQL availability failures on protected routes to sanitized HTTP
+`503` responses while preserving authentication errors and non-availability
+failures, and adds controlled request-ID logging without raw database exception
+text, tracebacks, credentials, or connection details. Deployment startup,
+migrations, CLI health checks, and HTTP probes remain distinct operations; see
+[Stage 6A deployment readiness and hardening](#stage-6a-deployment-readiness-and-hardening).
+Stage 6B remote deployment was not authorized or attempted.
+
+> **Scope:** Stages 1, 2, 3, and the Stage 4 `POST /answers` endpoint described
+> under [Stage 4 answer API](#stage-4-answer-api-post-answers), alongside the
+> Stage 3 `POST /events` endpoint under
+> [Stage 3 event ingestion API](#stage-3-event-ingestion-api-post-events).
+> Historical document/revision browsing APIs, supplier search APIs,
+> LLM/RAG/embeddings features, and frontend code are **not** implemented.
+> Isolated Stage 2 test-only routes continue to exercise the authorization
+> dependencies for the feed/reader permission matrix. See
 > [Out of scope / incomplete acceptance criteria](#out-of-scope--incomplete-acceptance-criteria).
 
 ## Stack and pinned dependencies
@@ -34,7 +62,7 @@ foreign key, index, and deferred finalization trigger.
 | pytest | 9.2.0 |
 
 Exact pins live in [`requirements.txt`](requirements.txt). No Redis, LLM/RAG
-framework, or other runtime dependency is installed.
+framework, embedding library, or other runtime dependency is installed.
 
 ## Directory structure
 
@@ -44,21 +72,25 @@ synq-fde/
 ├── .env                          # local secrets, git-ignored, never committed
 ├── .env.example                  # documented placeholders
 ├── .gitignore
-├── Dockerfile                    # optional app/healthcheck image
+├── Dockerfile                    # FastAPI service image (Uvicorn default CMD)
 ├── README.md
 ├── alembic.ini                   # no credentials stored here
 ├── docker-compose.yml            # PostgreSQL 16.4 service + named volume
+├── docs/
+│   └── DEPLOYMENT.md             # Stages 5–6A local deployment + hardening guide
 ├── pytest.ini
 ├── requirements.txt
 ├── app/
 │   ├── __init__.py
-│   ├── main.py                   # FastAPI create_app()/app; no DB on import
+│   ├── main.py                   # FastAPI create_app()/app; global error handlers
 │   ├── api/
-│   │   ├── router.py             # includes admin + events routers
+│   │   ├── router.py             # includes health + admin + events + answers routers
 │   │   ├── admin/
 │   │   │   └── companies.py      # POST /admin/companies
 │   │   └── routes/
-│   │       └── events.py         # POST /events (Stage 3)
+│   │       ├── answers.py        # POST /answers (Stage 4)
+│   │       ├── events.py         # POST /events (Stage 3)
+│   │       └── health.py         # GET /health/live, GET /health/ready (Stage 6A)
 │   ├── auth/
 │   │   ├── api_key.py            # Bearer extraction + credential re-exports
 │   │   ├── dependencies.py       # get_current_principal(), per-request session
@@ -70,11 +102,13 @@ synq-fde/
 │   │   ├── __init__.py
 │   │   ├── config.py             # pydantic-settings, URL/secret/Stage 2 policy guards
 │   │   ├── credentials.py        # synq_<key_id>.<secret> generation, parsing, HMAC
+│   │   ├── observability.py      # request/error correlation IDs + sanitized error logs
 │   │   └── security.py           # UTC helpers + constant-time comparison
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── base.py               # declarative Base + before_flush validation hook
 │   │   ├── constants.py          # enums mirrored by DB CHECK constraints
+│   │   ├── errors.py             # PostgreSQL availability-error classifier (Stage 6A)
 │   │   ├── session.py            # lazy engine/session factory, session_scope()
 │   │   └── models/
 │   │       ├── __init__.py
@@ -86,13 +120,17 @@ synq-fde/
 │   │       └── ingestion_event.py
 │   ├── modules/                  # placeholders only (documents, events)
 │   ├── schemas/
+│   │   ├── answers.py            # strict Stage 4 answer request/response schemas
 │   │   ├── events.py             # strict Stage 3 event request/response schemas
+│   │   ├── health.py             # Stage 6A liveness/readiness response schemas
 │   │   └── provisioning.py       # strict request/response schemas (no hashes)
 │   └── services/
+│       ├── answer_service.py          # Stage 4 latest-revision answer query/resolution
 │       ├── authentication_service.py  # DB-backed key verification, throttle
 │       ├── credential_service.py      # issue/expire/rotate/revoke/list
 │       ├── company_provisioning.py    # shared transactional provisioner
-│       └── event_ingestion_service.py # Stage 3 transaction, locking, revisions
+│       ├── event_ingestion_service.py # Stage 3 transaction, locking, revisions
+│       └── payment_term_extractor.py  # deterministic exact full-line extraction
 ├── docker/
 │   └── postgres/
 │       └── init/
@@ -114,10 +152,13 @@ synq-fde/
     │   ├── database.py           # synq_test_<12 hex> create/drop + Alembic helpers
     │   ├── data.py               # Core row factories/inserts/error assertions
     │   ├── stage2.py             # Stage 2 test app/settings/provisioning helpers
-    │   └── stage3.py             # Stage 3 ingestion test helpers/failure triggers
-    ├── unit/                     # config, credentials, security, schemas, ORM
-    ├── integration/              # Stage 1 DB + Stage 2 auth/API + Stage 3 events
-    └── concurrency/              # real multi-connection lock/race tests (Stages 1 & 3)
+    │   ├── stage3.py             # Stage 3 ingestion test helpers/failure triggers
+    │   ├── stage4.py             # Stage 4 answer helpers/seeding/reader keys
+    │   └── stage5.py             # Stage 5 acceptance HTTP/lock/integrity helpers
+    ├── unit/                     # config, credentials, security, schemas, ORM, extractor, Stage 6A classifier/logging
+    ├── integration/              # Stage 1 DB + Stage 2 auth/API + Stages 3/4 endpoints + Stage 6A health/outage
+    ├── concurrency/              # real multi-connection lock/race/snapshot tests (Stages 1, 3, 4)
+    └── acceptance/               # Stage 5–6A real Uvicorn/HTTP/PostgreSQL + Docker startup/healthcheck tests
 ```
 
 ## Database schema
@@ -276,6 +317,13 @@ foreign keys, field CHECK constraints, indexes, and deferred finalization
 trigger that `POST /events` needs. No table, column, or migration was added or
 changed, and `alembic check` still reports no drift.
 
+**Stage 4:** the same is true for deterministic answers. `documents` and
+`document_revisions` already provide `latest_revision_id`, external document
+IDs, stored supplier/visibility/excerpt fields, and the
+`idx_revisions_supplier_normalized` index on `lower(btrim(supplier))` used by
+the answer query. No table, column, index, constraint, or migration was added or
+changed, and `alembic check` still reports no drift.
+
 ## Quick start
 
 Prerequisites: Python 3.11+, Docker Desktop/Engine with Compose v2, and an
@@ -308,11 +356,16 @@ docker compose ps
 .\.venv\Scripts\python.exe -m scripts.seed_data
 # Optional legacy Stage 1 demo seed (Alder/Birch): .\.venv\Scripts\python.exe -m scripts.bootstrap
 
-# 6. Optional: serve the API locally (admin + Stage 3 event ingestion)
+# 6. Optional: serve the API locally (health probes + admin + Stage 3 ingestion + Stage 4 answers)
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
+#    GET http://127.0.0.1:8000/health/live   -> 200 {"status":"alive"}
+#    GET http://127.0.0.1:8000/health/ready  -> 200 ready or 503 not_ready
 
 # 7. With a feed API key from provisioning/rotation, POST /events
 #    (see "Stage 3 event ingestion API" below for request/response examples).
+
+# 8. With an operations/finance reader API key, POST /answers
+#    (see "Stage 4 answer API" below for request/response examples).
 ```
 
 `scripts.seed_data` and `scripts.bootstrap` are manual steps and never run
@@ -409,16 +462,16 @@ AuthenticatedPrincipal ──► authorization dependency (403 or allow)
 | --- | --- |
 | `get_current_principal()` | Authenticated company principal, any active type/role. Returns `401` generic when unauthenticated. |
 | `require_feed_identity()` | Only `identity_type == "feed"` and `role IS NULL`. Used by production `POST /events`. |
-| `require_reader_identity()` | Only `identity_type == "reader"` with role `operations` or `finance`. Reserved for the not-yet-implemented `POST /answers`. |
+| `require_reader_identity()` | Only `identity_type == "reader"` with role `operations` or `finance`. Used by production `POST /answers`. |
 | `require_platform_admin()` | Separate platform administrator secret only; never authenticates company credentials. |
 
 An authenticated identity lacking permission receives `403`
 `{"detail": "Insufficient permissions."}`; an unauthenticated request receives
-`401` generic first. Stage 3's production `POST /events` route now uses
-`require_feed_identity`; `POST /answers` remains out of scope. Stage 2 proved
-the matrix with isolated test-only routes (`tests/fixtures/stage2.py`), which
-still exist only in tests and do not conflict with the production `/events`
-route:
+`401` generic first. The production `POST /events` route uses
+`require_feed_identity`, and the production `POST /answers` route uses
+`require_reader_identity`. Stage 2 also proved the matrix with isolated
+test-only routes (`tests/fixtures/stage2.py`), which still exist only in tests
+and do not conflict with the production `/events` or `/answers` routes:
 
 | Caller | `POST /events` (`require_feed_identity`) | `POST /answers` (`require_reader_identity`) |
 | --- | --- | --- |
@@ -539,7 +592,7 @@ Status codes:
 | `400` | Server-policy/credential expiration error in the service, e.g. `non_expiring=true` while server opt-in is disabled, or an expiration that becomes invalid before persistence. |
 | `409` | Company slug already exists; no rows changed, no credentials rotated. |
 | `422` | Malformed body, invalid slug/name, unknown/privilege fields, naive/past `credential_expires_at`, conflicting `non_expiring` + expiration. |
-| `503` | `PLATFORM_ADMIN_API_KEY` (or HMAC secret) is not configured; fails closed. |
+| `503` | `PLATFORM_ADMIN_API_KEY` (or HMAC secret) is not configured, or expected PostgreSQL availability failure during provisioning (generic `Service temporarily unavailable.`); no rows changed. |
 
 ## Credential expiration, rotation, and revocation
 
@@ -713,10 +766,15 @@ Caveats:
 - Downstream developers must use the same `CREDENTIAL_HMAC_SECRET` used when
   their credentials were issued; changing it invalidates verification of
   existing hashes.
-- `Dockerfile` is an optional Stage 1 image (Python 3.11.9-slim, non-root user
-  `synq`, dependencies installed from pinned `requirements.txt`, default CMD
-  runs `python -m scripts.db_healthcheck --wait 30`). Compose currently defines
-  only the PostgreSQL service; wiring an app service is a later stage.
+- `Dockerfile` builds the FastAPI service image (Python 3.11.9-slim, non-root
+  user `synq` uid 10001, dependencies installed from pinned
+  `requirements.txt`). Its default `CMD` starts Uvicorn for `app.main:app` on
+  `0.0.0.0:${PORT:-8000}`; `PORT` defaults to `8000` and can be overridden at
+  runtime. Database migrations (`alembic upgrade head`) and
+  `python -m scripts.db_healthcheck` remain separate one-off commands. Compose
+  still defines only the PostgreSQL service; local application container runs
+  use `docker run` with a runtime environment file and a reachable PostgreSQL
+  network host. See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## Stage 1 bootstrap script (`scripts/bootstrap.py`)
 
@@ -766,7 +824,9 @@ Credential format and storage (shared with Stage 2):
   format; provision new Stage 2 credentials for a local database that predates
   Stage 2 rather than expecting those old keys to authenticate.
 
-## Health check script
+## Health check script and HTTP health endpoints
+
+The CLI script and the HTTP probes are **different operations**:
 
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.db_healthcheck                  # connectivity + status
@@ -778,7 +838,110 @@ It performs read-only queries: current database, server version, presence of
 the six required tables, and the Alembic revision. It never prints the database
 URL or password. Exit code is non-zero on connection failure, or on missing
 schema when `--require-schema` is set. `--interval SECONDS` controls the retry
-delay (default 0.5s).
+delay (default 0.5s). In the image it is invoked explicitly, e.g.
+`docker run --rm --env-file <env> --entrypoint python synq-fde-app:local -m scripts.db_healthcheck --wait 30 --require-schema`;
+it is **not** the container's default startup command.
+
+The FastAPI process exposes two unauthenticated HTTP probes:
+
+- `GET /health/live` — process liveness only; never queries PostgreSQL or any
+  external service. Always returns `200 {"status":"alive"}` while the process
+  is serving, including during a database outage.
+- `GET /health/ready` — runs read-only `SELECT 1` through SQLAlchemy/psycopg.
+  Returns `200 {"status":"ready","database":"available"}` when PostgreSQL is
+  reachable, or `503 {"status":"not_ready","database":"unavailable"}` when it
+  is not. Responses never include database hostnames, credentials, SQL, or
+  exception details; failures emit a sanitized log record with a request ID.
+
+Public `/openapi.json` stays static and returns `200` during an outage, so it
+is not a readiness probe. These endpoints add no schema change; the sole
+Alembic head remains `0001_initial_schema`.
+
+## Stage 5 acceptance and deployment verification
+
+Stage 5 adds verification only:
+
+- `tests/acceptance/` — **14 real-HTTP acceptance tests** that spawn the actual
+  FastAPI app in a real Uvicorn subprocess against a dedicated disposable
+  `synq_test_*` PostgreSQL database (created and migrated with Alembic), use
+  real HTTP connections, and never use SQLite or route mocks. Coverage includes:
+  - OpenAPI `0.4.0`, anonymous/bad-token generic `401`, admin key separation,
+    provisioning of `Acceptance Company A`/`acceptance-company-a` and
+    `Acceptance Company B`/`acceptance-company-b`, hash-only storage, identity
+    ownership, atomic provisioning rollback, duplicate slug `409`, expired,
+    revoked, and inactive credential rejection, and the feed/reader permission
+    matrix
+  - ingestion workflows, idempotent `retry`, same-event payload conflicts,
+    duplicate revision content vs same-revision conflicts, stale/higher
+    revision ordering, withdrawal tombstones, restoration, and stale-after-withdraw
+    behavior
+  - answer outcomes (`answered`, `insufficient_evidence`,
+    `conflicting_evidence`), role visibility, company isolation with shared
+    external document IDs, citation ordering/completeness, exact full-line
+    payment-term extraction rules (including int32 bounds), and sanitized `422`
+    validation errors
+  - real concurrency with controlled PostgreSQL advisory-lock barriers:
+    concurrent provisioning of the same slug, simultaneous identical/conflicting
+    events and revisions, document row-lock serialization with an unrelated
+    document progressing concurrently, out-of-order revision races, and
+    withdrawal/upsert races; each test also runs read-only database integrity
+    checks over the acceptance database.
+- Containerized staging verification and the local deployment procedure are
+  documented in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Stage 5 local
+  containerized staging verification passed (image build/contents, migration
+  upgrade/downgrade/upgrade + `alembic check`, real HTTP smoke, app/DB
+  persistence, DB outage/recovery, fail-closed config, security/log checks,
+  integrity SQL, and modest load). Stage 5 originally ran the image with an
+  explicit Uvicorn command because the default `CMD` was a one-shot health
+  check; Stage 6A changed the default `CMD` to the Uvicorn service and re-verified
+  default startup locally. Remote staging was not executed: there is no
+  existing deployment target, provider account, or credentials, and creating
+  paid infrastructure requires explicit authorization.
+
+## Stage 6A deployment readiness and hardening
+
+Stage 6A adds no schema change or migration; the sole Alembic head remains
+`0001_initial_schema`. It provides:
+
+- **Container startup:** `Dockerfile` defaults to
+  `python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` as
+  non-root `synq` (uid `10001`), with `PORT` defaulting to `8000`. Migrations
+  (`--entrypoint alembic ... upgrade head`) and the standalone CLI database
+  health check (`--entrypoint python ... -m scripts.db_healthcheck ...`) are
+  separate commands and are not run as container startup.
+- **HTTP health probes:** unauthenticated `GET /health/live`
+  (`200 {"status":"alive"}`, no DB/external dependency) and `GET /health/ready`
+  (read-only `SELECT 1`; `200 {"status":"ready","database":"available"}` or
+  `503 {"status":"not_ready","database":"unavailable"}` with no internal
+  details). Both are in `/openapi.json` under version `0.4.0`.
+- **Database outage behavior:** expected PostgreSQL availability failures
+  (connection refused/timeout/invalidated, shutdown/crash, pool timeout, too
+  many connections, connection-class SQLSTATEs) return sanitized HTTP `503`
+  (`{"detail":"Service temporarily unavailable."}`) from protected routes
+  (`POST /admin/companies`, `POST /events`, `POST /answers`), including when
+  they occur during authentication/session work. Missing/invalid credentials
+  that can be evaluated still return `401` (and wrong identity types `403`).
+  Ordinary SQL/constraint/programming errors and unexpected exceptions are not
+  converted to `503`; existing route-level `500` contracts remain, and
+  unexpected errors remain distinguishable. `GET /health/live` stays `200`;
+  `GET /health/ready` returns the `503` readiness body. No application restart
+  is required after PostgreSQL recovers (`pool_pre_ping=True`).
+- **Sanitized logging:** each HTTP response carries a generated `X-Request-ID`.
+  Expected outage failures log structured context (`error_category`,
+  `error_type`, HTTP method, path, request ID) without raw database exception
+  messages, tracebacks, SQL, bound parameters, request payloads, `Authorization`
+  headers, API keys, passwords, connection strings, or internal DB hostnames.
+  Unexpected database errors log only their class name plus the same context;
+  existing safe route error messages (`Answer processing failure (...)`,
+  `Answer database failure (...)`, etc.) remain unchanged.
+- **Verification and documentation:** real-PostgreSQL tests cover health
+  success/outage/sanitization, protected-route `503` vs `401` vs `500` vs
+  success, logging redaction, and Docker image build/default Uvicorn
+  startup/`0.0.0.0`/non-root/custom `PORT`/standalone CLI healthcheck.
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) documents image build, startup,
+  required env vars, PostgreSQL connectivity, migration command, CLI health
+  check vs HTTP probes, outage/recovery behavior, and local container commands.
+  Remote deployment (Stage 6B) was not authorized, implemented, or executed.
 
 ## Tests
 
@@ -813,26 +976,45 @@ Or by suite (directory-based markers are added automatically):
 .\.venv\Scripts\python.exe -m pytest tests\unit -q
 .\.venv\Scripts\python.exe -m pytest -m integration -q
 .\.venv\Scripts\python.exe -m pytest -m concurrency -q
+.\.venv\Scripts\python.exe -m pytest -m acceptance -q
 ```
 
-Last full local run against real PostgreSQL 16.4 (Stages 1 + 2 + 3):
-**411 passed** in a fresh run (0 failed, 0 skipped, 0 deselected in the full
-run):
+Stage 4–6A focused suites:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\unit\test_stage4_payment_terms.py tests\unit\test_stage4_answer_schemas.py -q
+.\.venv\Scripts\python.exe -m pytest tests\integration\test_stage4_answers.py -q
+.\.venv\Scripts\python.exe -m pytest tests\concurrency\test_stage4_answer_snapshots.py -q
+.\.venv\Scripts\python.exe -m pytest tests\unit\test_stage6a_database_errors.py tests\unit\test_stage6a_observability.py tests\integration\test_stage6a_health_and_outage.py -q
+.\.venv\Scripts\python.exe -m pytest tests\acceptance -q
+```
+
+The acceptance suite includes Stage 6A Docker verification that builds the
+local image, starts the default Uvicorn command as non-root with a custom
+`PORT`, and runs the standalone CLI health check; it requires a working Docker
+Engine in addition to the PostgreSQL prerequisites above.
+
+Last full local run against real PostgreSQL 16.4 (Stages 1 + 2 + 3 + 4 + Stage 5
+acceptance + Stage 6A health/outage/Docker verification): **605 passed** in a
+fresh run (0 failed, 0 skipped, 0 deselected in the full run):
 
 | Suite | Tests | Focus |
 | --- | --- | --- |
-| `tests/unit` | 194 | Settings/URL validation and secret guards, credential format/HMAC derivation, bearer extraction, Stage 2 schema/expiry policy, constant-time helpers, ORM `validate()` and `before_flush` behaviour, and Stage 3 event schema strictness, normalization, response contract, and OpenAPI shape |
-| `tests/integration` | 202 | All Stage 1 DB/migration/constraint/bootstrap/healthcheck suites, Stage 2 real-PostgreSQL authentication, permission matrix, platform-admin protection, provisioning API/rollback/duplicates/CLI sharing, expiration/grace/manual rotation/revocation, CLI lifecycle/output security, seed idempotency/environment restrictions, and two-company isolation; plus Stage 3 `POST /events` end-to-end ingestion, idempotent retries (key order and omitted vs explicit-null withdrawal fields), revision ordering/duplicate/conflict/rollback, withdrawal tombstones and restoration, stale-after-withdraw, auth and company isolation, injected-failure atomic rollback at document/revision/pointer/finalization steps, sanitized errors, and OpenAPI |
-| `tests/concurrency` | 15 | Concurrent document creation (`ON CONFLICT` convergence and plain unique-violation loser), concurrent event reservation with observed lock wait, commit winner vs rollback-then-winner, `SELECT ... FOR UPDATE` blocking and `FOR UPDATE NOWAIT` (`55P03`) under commit/rollback; plus Stage 3 real-service races: concurrent initial document creation converging on one document, concurrent higher revisions keeping the pointer monotonic, identical event race yielding one `applied` + one `retry`, same-event different-payload race yielding one winner + one `409`, same-revision different-content race yielding one winner + rolled-back loser, same-revision identical-content race yielding `applied` + `duplicate_revision`, observed wait on the document row lock, and non-blocking ingestion for a different document while another is locked |
+| `tests/unit` | 310 | Settings/URL validation and secret guards, credential format/HMAC derivation, bearer extraction, Stage 2 schema/expiry policy, constant-time helpers, ORM `validate()` and `before_flush` behaviour, Stage 3 event schema strictness/normalization/response contract, Stage 4 exact payment-term extraction (including int32 bounds), strict answer request/response/citation invariants, service input guards, and OpenAPI shape; plus Stage 6A database-availability classifier coverage (connection/capacity vs SQL/constraint/programming errors) and request-context/log-sanitization helpers (no headers, query strings, secrets, connection strings, hostnames, or exception text) |
+| `tests/integration` | 260 | All Stage 1 DB/migration/constraint/bootstrap/healthcheck suites, Stage 2 real-PostgreSQL authentication, permission matrix, platform-admin protection, provisioning API/rollback/duplicates/CLI sharing, expiration/grace/manual rotation/revocation, CLI lifecycle/output security, seed idempotency/environment restrictions, and two-company isolation; Stage 3 `POST /events` end-to-end ingestion, idempotent retries (key order and omitted vs explicit-null withdrawal fields), revision ordering/duplicate/conflict/rollback, withdrawal tombstones and restoration, stale-after-withdraw, auth and company isolation, injected-failure atomic rollback at document/revision/pointer/finalization steps, sanitized errors, and OpenAPI; Stage 4 `POST /answers` basics, exact/case-insensitive/trimmed supplier matching including SQL `LOWER(BTRIM(supplier))`, company scoping, principal-only tenancy/role, latest-revision replacement, withdrawal/restoration, visibility rules, inaccessible-latest no-fallback, exact full-line extraction and int32 boundary, answered/insufficient/conflicting resolution (including within one document), citation identity/order/completeness/isolation, reader auth/credential lifecycle/feed 403/sanitized 422/500, and OpenAPI; plus Stage 6A real-PostgreSQL health success and outage responses, protected-route `503` vs `401`/success behavior, sanitized logging without credentials/URLs/hostnames/tracebacks, and non-availability SQL/unexpected errors remaining `500` |
+| `tests/concurrency` | 18 | Concurrent document creation (`ON CONFLICT` convergence and plain unique-violation loser), concurrent event reservation with observed lock wait, commit winner vs rollback-then-winner, `SELECT ... FOR UPDATE` blocking and `FOR UPDATE NOWAIT` (`55P03`) under commit/rollback; Stage 3 real-service races: concurrent initial document creation converging on one document, concurrent higher revisions keeping the pointer monotonic, identical event race yielding one `applied` + one `retry`, same-event different-payload race yielding one winner + one `409`, same-revision different-content race yielding one winner + rolled-back loser, same-revision identical-content race yielding `applied` + `duplicate_revision`, observed wait on the document row lock, and non-blocking ingestion for a different document while another is locked; plus Stage 4 snapshot tests: uncommitted newer revision (commit and rollback), no partial multi-document state, and a real Stage 3 ingestion paused mid-transaction while answers consistently read the prior snapshot then the committed revision |
+| `tests/acceptance` | 17 | Stage 5 real Uvicorn + real HTTP + dedicated disposable PostgreSQL: provisioning/auth/credential lifecycle, ingestion/idempotency/conflicts, withdrawals/restoration, answer outcomes/citations/extraction/isolation, controlled advisory-lock concurrency races, and read-only database integrity assertions; plus Stage 6A real-HTTP health endpoint acceptance and Docker image build/default Uvicorn startup (`0.0.0.0`, custom `PORT`, non-root uid `10001`), outage `503` without secret leakage in responses/logs, and standalone CLI database health check |
 
-Stage 3 added 124 tests (71 unit, 45 integration, 8 concurrency). All 287
-pre-existing Stage 1 and Stage 2 tests (123 unit, 157 integration, 7
-concurrency) continue to pass. Both Stage 2 and Stage 3 use the same disposable
-`synq_test_*` database with fresh Alembic migrations; the Stage 2 test-only
-`/events` and `/answers` probe routes exist only inside tests, while the
-production `/events` route is separate and fully implemented in Stage 3.
-Stage 1/2/3 tests require no additional migration; the sole Alembic head remains
-`0001_initial_schema`.
+Stages 1–4 remain **576 passed** (304 unit, 254 integration, 18 concurrency);
+Stage 5 added 14 acceptance tests for **590 total**; Stage 6A added 15 tests
+(6 unit, 6 integration, 3 acceptance) for **605 total**. Stage 3 added 124 tests
+(71 unit, 45 integration, 8 concurrency). Stage 4 added 165 tests (110 unit, 52
+integration, 3 concurrency). All pre-existing Stage 1/2/3/4/5 tests continue to
+pass alongside the Stage 6A tests. The acceptance suite uses its own dedicated
+session-scoped disposable `synq_test_*` database and real Uvicorn subprocess;
+Stages 2, 3, and 4 test-only probe routes remain distinct from the production
+`/events` and `/answers` routes. Stage 1–6A tests require no additional
+migration; the sole Alembic head remains `0001_initial_schema`.
 
 Notable database-level cases verified with Core SQL (bypassing ORM
 validation): cross-company document references in events are rejected with
@@ -970,7 +1152,8 @@ documentation URLs.
 | `409` | Revision conflict | The revision number already exists for this document with different content (including upsert vs withdraw). The new event reservation is rolled back; neither revision history nor pointer changes. |
 | `422` | Validation error | Strict schema violation; nothing written. |
 | `401` / `403` | Authentication / permission error | Generic Stage 2 errors; nothing written. |
-| `500` | Processing failure | Consistency or database failure; the whole transaction rolls back and `{"detail": "Event processing failed."}` is returned. |
+| `503` | Database unavailable | Expected PostgreSQL availability failure (connection refused/timeout/lost, shutdown/restart, pool exhaustion); generic `{"detail": "Service temporarily unavailable."}`, nothing committed. |
+| `500` | Processing failure | Non-availability database or consistency failure; the whole transaction rolls back and `{"detail": "Event processing failed."}` is returned. |
 
 **Conflict precedence:** an already-existing revision is checked by content
 **before** staleness. Therefore an incoming lower revision that matches an
@@ -1126,27 +1309,256 @@ locks provide the serialization.
   cross-company data.
 - `422` responses are sanitized field error objects without echoed input values
   or Pydantic documentation links.
-- Database and consistency failures return `500 {"detail": "Event processing
-  failed."}` after rollback. The route logs only a generic message and exception
-  class name; SQL statements, bound parameters, payloads, and connection
-  details are never logged or returned. SQLAlchemy engines also use
+- Expected database availability failures return `503 {"detail": "Service
+  temporarily unavailable."}` with a controlled `database_failure` log record
+  (category, exception class, method, path, request ID) and no raw exception
+  text. Other database and consistency failures return
+  `500 {"detail": "Event processing failed."}` after rollback. The route logs
+  only a generic message, exception class name, and request context; SQL
+  statements, bound parameters, payloads, connection details, credentials, and
+  traces are never logged or returned. SQLAlchemy engines also use
   `hide_parameters=True` for exception rendering.
 - An event whose request failed after rollback can be retried safely; an event
   that committed but whose response was lost returns `retry` on resend without
   reprocessing.
 
+## Stage 4 answer API (`POST /answers`)
+
+Stage 4 implements the read-only supplier answer endpoint in four focused
+layers:
+
+- `app/api/routes/answers.py` — thin `POST /answers` route using
+  `require_reader_identity`, mapping expected failures to safe HTTP errors.
+- `app/schemas/answers.py` — strict two-field request model, three-field
+  response model, citation model, and status/citation invariant validation.
+- `app/services/answer_service.py` — company/role-scoped latest-revision lookup
+  and deterministic resolution.
+- `app/services/payment_term_extractor.py` — exact full-line payment-term
+  extraction with safe PostgreSQL integer bounds.
+
+No Stage 4 migration was added. The endpoint reads the existing `documents` and
+`document_revisions` tables through `documents.latest_revision_id` and uses the
+existing `idx_revisions_supplier_normalized` expression index. The API/OpenAPI
+version is `0.4.0`.
+
+### Authentication, authorization, and tenancy
+
+- Authenticate with `Authorization: Bearer <reader_api_key>`.
+- Only active `reader` identities with role `operations` or `finance` may call
+  the endpoint. A valid `feed` credential receives
+  `403 {"detail": "Insufficient permissions."}`.
+- Missing, malformed, unknown, wrong-secret, expired, revoked, or inactive
+  credentials follow Stage 2 behavior: `401 {"detail": "Authentication failed."}`
+  with `WWW-Authenticate: Bearer`, without revealing which check failed or
+  echoing credentials.
+- **Company and role come exclusively from the authenticated principal**
+  (`principal.company_id` and `principal.role`). A `company_id` or `role` field
+  in the JSON body is rejected as an unexpected field (`422`); query parameters
+  such as `?company_id=...` or `?role=...` are ignored.
+
+### Request contract and examples
+
+The request body must be a JSON object containing exactly two required,
+non-empty strings: `supplier` and `question`. Surrounding whitespace is trimmed;
+wrong types, blank/whitespace-only values, malformed JSON, non-object bodies,
+missing fields, and unexpected fields return `422`.
+
+The only supported question is `What are the payment terms?`, matched
+case-insensitively after trimming. Any other question returns `422`.
+
+```http
+POST /answers HTTP/1.1
+Host: localhost:8000
+Authorization: Bearer synq_<reader-key-id>.<secret>
+Content-Type: application/json
+
+{
+  "supplier": "Kite Bearings",
+  "question": "What are the payment terms?"
+}
+```
+
+Answered response (`200`):
+
+```json
+{
+  "status": "answered",
+  "net_days": 45,
+  "citations": [
+    {
+      "document_id": "DOC-101",
+      "revision": 2,
+      "supplier": "Kite Bearings",
+      "evidence": "Payment terms: net 45 days."
+    }
+  ]
+}
+```
+
+Insufficient evidence (`200`):
+
+```json
+{
+  "status": "insufficient_evidence",
+  "net_days": null,
+  "citations": []
+}
+```
+
+Conflicting evidence (`200`):
+
+```json
+{
+  "status": "conflicting_evidence",
+  "net_days": null,
+  "citations": [
+    {
+      "document_id": "DOC-101",
+      "revision": 2,
+      "supplier": "Kite Bearings",
+      "evidence": "Payment terms: net 30 days."
+    },
+    {
+      "document_id": "DOC-205",
+      "revision": 1,
+      "supplier": "Kite Bearings",
+      "evidence": "Payment terms: net 45 days."
+    }
+  ]
+}
+```
+
+Every successful response has **exactly** the three keys `status`, `net_days`,
+and `citations`; `net_days` is always present and serialized as `null` when not
+answered. No internal IDs, principal fields, credentials, or debug metadata are
+returned.
+
+### Supplier matching and company scope
+
+- The service normalizes the request with
+  `normalized_supplier = supplier.strip().casefold()`.
+- The SQL predicate is equivalent to
+  `LOWER(BTRIM(document_revisions.supplier)) = normalized_supplier`, scoped to
+  `documents.company_id = principal.company_id`.
+- Matching is exact after trimming/case normalization: there is no fuzzy,
+  substring, prefix, token, or similarity matching. `Kite` or `Bearings` does
+  not match `Kite Bearings`, and internal whitespace differences do not match.
+- The existing expression index on `lower(btrim(supplier))` supports this
+  predicate; citations report the stored supplier value from the matched
+  revision.
+
+### Latest revision, withdrawal, and visibility
+
+- Retrieval joins each company document to the revision referenced by
+  `documents.latest_revision_id`. The latest revision is identified before
+  withdrawal, visibility, operation, or supplier predicates are applied to that
+  joined revision.
+- Older revisions are never loaded as candidates. If the latest revision is
+  withdrawn or outside the reader's visibility, the document is excluded; the
+  answer never falls back to an older revision's content or citations.
+- A latest `withdraw` revision excludes the document entirely. A higher-numbered
+  `upsert` revision moves the pointer and restores the document with the new
+  content.
+- Visibility is enforced by the principal's role:
+  - `operations` readers see only `operations` revisions.
+  - `finance` readers see `operations` and `finance` revisions.
+- Withdrawn, inaccessible, and historical revision content never affects
+  `status`, `net_days`, conflict detection, citations, or errors.
+
+### Evidence extraction
+
+Each joined excerpt is split into lines and each line is trimmed. A line is
+accepted only if it matches the exact full-line pattern:
+
+```text
+^Payment terms: net ([1-9][0-9]*) days\.$
+```
+
+Capitalization, wording, spacing, and the final period must match exactly;
+prefix/suffix text and malformed lines are ignored. Every valid line is
+extracted independently, including multiple valid lines in one excerpt.
+Extracted values must be positive PostgreSQL `INTEGER` values
+(`1..2147483647`); zero, leading-zero forms, negative values, non-decimal
+digits, and overflow values are skipped safely.
+
+### Deterministic resolution and statuses
+
+| Status | `net_days` | `citations` | Condition |
+| --- | --- | --- | --- |
+| `answered` | positive integer | non-empty | At least one valid evidence line exists and every valid line agrees on one `net_days` value. |
+| `insufficient_evidence` | `null` | `[]` | No matching document has a valid accepted evidence line. |
+| `conflicting_evidence` | `null` | non-empty | Valid evidence lines contain at least two distinct `net_days` values, including conflicts within a single document. |
+
+Resolution is purely deterministic: matching evidence values are returned as a
+number, while conflicting values are returned as `conflicting_evidence` with
+all evidence cited instead of guessing or prioritizing a document.
+
+### Citations
+
+Each valid extracted evidence line contributes one citation with
+
+- `document_id`: the document's external ID (`documents.external_document_id`),
+  never the internal UUID;
+- `revision`: the latest revision number;
+- `supplier`: the stored revision supplier; and
+- `evidence`: the exact trimmed evidence line.
+
+Citations are deterministic: ordered by external `document_id` ascending, then
+by line order within the excerpt. Every valid evidence line is cited; no
+withdrawn document, inaccessible revision, historical revision, or fabricated
+ID can appear.
+
+### Snapshot consistency and read-only query strategy
+
+The service issues **one SQL `SELECT` statement** in `READ COMMITTED`: an inner
+join from `documents` to `document_revisions` on
+`documents.latest_revision_id = document_revisions.id`, with company, upsert,
+normalized-supplier, and visibility predicates applied after the join and
+deterministic ordering in SQL. There are no document row locks, `FOR UPDATE`
+clauses, writes, or multi-statement read transactions; PostgreSQL's
+single-statement `READ COMMITTED` snapshot provides one consistent view of all
+documents/revisions for the answer. An uncommitted newer revision or an
+in-progress Stage 3 ingestion transaction is not visible until commit, and a
+multi-document ingestion transaction cannot produce a partial answer.
+
+### Deterministic, not LLM-generated
+
+Answers are generated only by the SQL retrieval, exact regex line extraction,
+and deterministic resolution rules above. There is **no LLM, RAG pipeline,
+embedding, vector search, Redis, external API, or generative text** in the
+request path. No answer is guessed or synthesized: the response contains only
+the resolved `status`, `net_days`, and verifiable citations, and identical
+committed state with the same principal and request produces the same result.
+
+### Errors and safe logging
+
+- `401` and `403` follow the shared Stage 2 authentication/authorization
+  conventions (`Authentication failed.` / `Insufficient permissions.`).
+- `422` validation errors contain only sanitized `type`, `loc`, and `msg`
+  entries; Pydantic documentation links and echoed input values are omitted.
+- Database availability failures return `503 {"detail": "Service temporarily
+  unavailable."}` and log a controlled `database_failure` record with category,
+  exception class name, method, path, and request ID—no raw exception text or
+  traceback. Other database failures return `500 {"detail": "Answer processing
+  failed."}` and log only `Answer database failure (<ExceptionClassName>).`;
+  unexpected failures return the same safe `500` and log only
+  `Answer processing failure (<ExceptionClassName>).` SQL text, bound
+  parameters, excerpt/supplier content, URLs, hashes, stack traces, credentials,
+  and cross-company data are not returned or logged. The endpoint is read-only,
+  so a failed request changes no data and can be retried safely.
+
 ## Out of scope / incomplete acceptance criteria
 
-Stage 3 delivers the `POST /events` ingestion endpoint and its transactional
-processing. The following remain intentionally not implemented and must not be
-presented as complete:
+Stage 4 delivers the deterministic `POST /answers` endpoint on top of Stage 3's
+ingestion and Stage 2 authentication. The following remain intentionally not
+implemented and must not be presented as complete:
 
-- `POST /answers` production HTTP endpoint, request/response schemas, and its
-  business logic. `require_reader_identity` exists and is proven with isolated
-  test-only routes.
 - Historical document/revision query APIs, event-ledger browsing APIs, and
-  supplier search APIs. Events and revisions are persisted for future read-side
-  features, but no read endpoints exist yet.
+  supplier search/listing APIs. Events and revisions are persisted and answers
+  read the latest pointer, but no historical or search endpoints exist yet.
+- LLM/RAG features, free-form answer generation, embeddings, vector search,
+  Redis, queues/workers, and external model/API integrations.
+- Frontend code or UI.
 - Database-level enforcement that `latest_revision_id` is the highest revision
   number (documented limitation; maintained transactionally by Stage 3 under
   the per-document row lock).
@@ -1162,12 +1574,26 @@ presented as complete:
 - Authentication on the Stage 1 `scripts/bootstrap.py`, `db_healthcheck.py`, or
   Alembic commands; they remain operator-local scripts (seed data is
   environment-restricted, bootstrap is manual and not auto-run).
-- LLM/RAG features, answer generation, Redis, queues/workers, and embeddings.
-- Production deployment hardening: TLS, secret manager, backups, monitoring,
-  connection-pool sizing/load testing, CI pipeline, and non-demo users.
-- Git operations for the Stage 3 working tree: committing, pushing, or opening
-  a pull request requires explicit authorization and is not part of the Stage 3
-  delivery.
+- Remaining production deployment hardening: TLS/reverse proxy, secret manager,
+  automated backups/PITR, monitoring/alerting/metrics endpoints, rate limiting,
+  connection-pool sizing/tuning, centralized log aggregation, multi-worker/HA,
+  and resource limits. Stage 6A implements only application-level HTTP probes,
+  database-outage `503` mapping, and sanitized application error logging.
+- Remote staging deployment, hosted PostgreSQL, DNS/TLS, CI image
+  publish/deploy jobs, or any Stage 6B work: **blocked/not executed** because no
+  existing deployment target, provider account, credentials, or
+  paid-infrastructure authorization exists. Local containerized verification
+  is documented in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md); this is not a
+  claim that remote staging was deployed.
+- Only the unauthenticated `GET /health/live` and `GET /health/ready` probes
+  exist; there is no metrics, diagnostics, or broader `/health` API.
+  `GET /health/live` checks process liveness only, `GET /health/ready` checks
+  PostgreSQL with `SELECT 1`, and the separate `scripts.db_healthcheck` CLI
+  remains the schema/Alembic-revision check. Public `/openapi.json` returning
+  `200` does not prove database readiness.
+- Git operations for the current Stages 4/5/6A working tree: committing,
+  pushing, or opening a pull request requires explicit authorization and is not
+  part of this delivery.
 
 ## Troubleshooting
 
@@ -1177,8 +1603,8 @@ presented as complete:
   in `.env`; asyncpg/psycopg2 URLs are rejected.
 - **Schema warning / missing tables** — run
   `.\.venv\Scripts\alembic.exe upgrade head`, then re-run the health check with
-  `--require-schema`. No Stage 2 or Stage 3 migration is needed; the existing
-  Stage 1 schema is already current.
+  `--require-schema`. No Stage 2, Stage 3, or Stage 4 migration is needed; the
+  existing Stage 1 schema is already current.
 - **Admin API returns `503 Platform administration is not configured`** — set
   `PLATFORM_ADMIN_API_KEY` to a value of at least 32 characters in `.env` and
   restart the process.
@@ -1192,8 +1618,8 @@ presented as complete:
   responses do not reveal which condition failed.
 - **`403 Insufficient permissions.`** — the credential is valid but the identity
   type/role is not allowed for that route (feeds are allowed only on
-  `POST /events`; readers are reserved for the not-yet-implemented `/answers`,
-  with that permission matrix proven only by tests).
+  `POST /events`; readers with role `operations` or `finance` are allowed only
+  on `POST /answers`).
 - **`POST /events` returns `409`** — either the `event_id` was already accepted
   for this company with a different normalized payload, or the document
   revision number already exists with different content. Nothing was changed;
@@ -1204,10 +1630,36 @@ presented as complete:
   upsert fields, non-null withdrawal fields, or an unexpected field such as
   `company_id`). Inspect `detail[].loc`/`msg` and resend a corrected event;
   nothing was written.
-- **`POST /events` returns `500 Event processing failed.`** — a database or
-  consistency failure rolled the transaction back; no event, revision, or
-  pointer change committed. Retry is safe; server logs deliberately omit SQL,
-  bound parameters, payloads, and connection details.
+- **`POST /events` returns `500 Event processing failed.`** — a database
+  program/consistency failure rolled the transaction back; no event, revision,
+  or pointer change committed. Retry is safe; server logs deliberately omit SQL,
+  bound parameters, payloads, and connection details. Expected database
+  availability failures return `503` instead (see below).
+- **`POST /events` or `POST /answers` or `POST /admin/companies` returns `503
+  Service temporarily unavailable.`** — expected PostgreSQL availability
+  failure (connection refused/timeout/lost, server shutdown/restart, pool
+  timeout, too many connections). `GET /health/live` should still return `200`
+  while `GET /health/ready` returns `503 {"status":"not_ready","database":"unavailable"}`.
+  Check PostgreSQL/network/`DATABASE_URL`; missing/invalid credentials still
+  return `401` when authentication can be evaluated. After PostgreSQL recovers,
+  requests succeed without restarting the application.
+- **`GET /health/ready` returns `503`** — intentionally minimal body
+  `{"status":"not_ready","database":"unavailable"}`; it does not expose
+  hostnames, passwords, SQL, or exception text. Use
+  `python -m scripts.db_healthcheck --wait 30 --require-schema` for a
+  connectivity/schema diagnostic. `/openapi.json` is static/public and still
+  returns `200` during a database outage; do not use it as a readiness probe.
+- **`POST /answers` returns `422`** — the request violated strict validation
+  (missing/blank/non-string `supplier` or `question`, non-object/invalid JSON,
+  an unexpected field such as `company_id` or `role`, or an unsupported
+  question). Inspect `detail[].loc`/`msg` and send exactly the supported
+  question; nothing was changed.
+- **`POST /answers` returns `500 Answer processing failed.`** — a database
+  program or unexpected failure occurred during the read-only answer query. No
+  data was changed and retry is safe; server logs contain only the safe failure
+  message, exception class name, and controlled request context—never SQL,
+  parameters, document content, credentials, connection details, or traces.
+  Expected database availability failures return `503` instead.
 - **`409 A company with this slug already exists.`** — choose a different slug.
   Provisioning never rotates or replaces credentials on a duplicate request;
   use the credential CLI to rotate/revoke explicitly.
@@ -1229,3 +1681,21 @@ presented as complete:
 - **Lost demo API keys** — hashes are one-way and the plaintext is not stored.
   Reset the disposable local volume and seed again, or explicitly rotate/create
   a replacement credential; reruns never rotate automatically.
+- **HTTP health probes** — `GET /health/live` reports process liveness
+  (`200 {"status":"alive"}`) without PostgreSQL; `GET /health/ready` runs
+  `SELECT 1` and reports `200 {"status":"ready","database":"available"}` or
+  `503 {"status":"not_ready","database":"unavailable"}`. Use
+  `python -m scripts.db_healthcheck --wait 30 --require-schema` (or its
+  container one-off form) when you also need the six-table/schema revision
+  check. `/openapi.json` is static/public and still returns `200` during a
+  database outage; do not use it as a readiness probe.
+- **Remote staging / Stage 6B not deployed** — see
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the verified local
+  containerized deployment/hardening procedure and observed outage/recovery
+  behavior. Remote deployment remains unapproved and unexecuted.
+- **Startup vs migration vs CLI healthcheck** — the image's default `CMD` now
+  runs Uvicorn (`app.main:app` on `0.0.0.0:${PORT:-8000}`, non-root `synq`), so
+  the container serves HTTP. Run migrations separately with
+  `--entrypoint alembic ... upgrade head`; run the standalone CLI database
+  check with `--entrypoint python ... -m scripts.db_healthcheck --wait 30 --require-schema`.
+  Override the listen port with `-e PORT=9000 -p 127.0.0.1:9000:9000`.

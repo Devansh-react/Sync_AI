@@ -17,7 +17,11 @@ COPY app ./app
 COPY migrations ./migrations
 COPY scripts ./scripts
 
+ENV PORT=8000
+EXPOSE 8000
+
 USER synq
 
-# Waits up to 30 seconds for PostgreSQL before exiting non-zero.
-CMD ["python", "-m", "scripts.db_healthcheck", "--wait", "30"]
+# Start the FastAPI service. Override PORT to listen on another container port.
+# Database migrations and scripts.db_healthcheck remain separate one-off commands.
+CMD ["sh", "-c", "exec python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
