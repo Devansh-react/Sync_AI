@@ -1,4 +1,4 @@
-# Synq AI — Stages 1–5 with Stage 6A Deployment Readiness and Hardening
+# Synq AI — Stages 1–5 with Stage 6A Hardening and Stage 6C Staging Deployment
 
 Stage 4 builds on the completed Stage 1 PostgreSQL foundation, Stage 2 API-key
 authentication, and Stage 3 transactional event ingestion in `synq-fde`. It adds
@@ -18,10 +18,10 @@ real-HTTP acceptance suite in `tests/acceptance/` (actual Uvicorn process +
 disposable PostgreSQL + real HTTP, including controlled PostgreSQL lock
 barriers), local containerized staging-like deployment verification, and
 deployment documentation in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Remote
-staging deployment remains **blocked/not executed** because the repository has
-no staging target or deployment credentials and no paid infrastructure was
-authorized; see the deployment document and
-[Stage 5 acceptance and deployment verification](#stage-5-acceptance-and-deployment-verification).
+staging deployment was **blocked/not executed at Stage 5** because there was no
+staging target or deployment credentials and no paid infrastructure had been
+authorized; Stage 6C later added a staging-only Railway/Neon deployment (see
+below).
 
 Stage 6A deployment readiness and hardening adds **no product features or schema
 changes**. It changes the image's default startup from a one-shot health check
@@ -34,7 +34,15 @@ failures, and adds controlled request-ID logging without raw database exception
 text, tracebacks, credentials, or connection details. Deployment startup,
 migrations, CLI health checks, and HTTP probes remain distinct operations; see
 [Stage 6A deployment readiness and hardening](#stage-6a-deployment-readiness-and-hardening).
-Stage 6B remote deployment was not authorized or attempted.
+
+Stage 6C adds a **staging-only** deployment on Railway
+(`https://synq-api-staging.up.railway.app`, Singapore) backed by a non-primary
+Neon staging branch and least-privilege runtime role, plus optional
+env-driven CORS (`CORS_ALLOWED_ORIGINS`) for the Lovable frontend. Production
+was not modified, migrated, or deployed. See
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) and
+[`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md) for staging and
+Lovable integration details.
 
 > **Scope:** Stages 1, 2, 3, and the Stage 4 `POST /answers` endpoint described
 > under [Stage 4 answer API](#stage-4-answer-api-post-answers), alongside the
@@ -391,6 +399,7 @@ or commits. If `PLATFORM_ADMIN_API_KEY` is unset or shorter than 32 characters,
 | `CREDENTIAL_ALLOW_NON_EXPIRING` | no | Default `false`; non-expiring credentials require BOTH this server opt-in and an explicit request `non_expiring=true`. |
 | `CREDENTIAL_LAST_USED_UPDATE_INTERVAL_SECONDS` | no | Default `300` (range 0–86400); throttles `last_used_at` writes; `0` updates every request. |
 | `CREDENTIAL_ROTATION_GRACE_MINUTES` | no | Default `15` (range 1–1440); default grace window for grace-mode rotation. |
+| `CORS_ALLOWED_ORIGINS` | no | Comma-separated browser origins allowed by CORS; empty disables CORS headers, `*` allows any origin (no cookies/credentials are used). |
 
 \* Either `DATABASE_URL` must be set or `POSTGRES_PASSWORD` must be set so the
 URL can be derived. `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD`
@@ -894,9 +903,11 @@ Stage 5 adds verification only:
   integrity SQL, and modest load). Stage 5 originally ran the image with an
   explicit Uvicorn command because the default `CMD` was a one-shot health
   check; Stage 6A changed the default `CMD` to the Uvicorn service and re-verified
-  default startup locally. Remote staging was not executed: there is no
-  existing deployment target, provider account, or credentials, and creating
-  paid infrastructure requires explicit authorization.
+  default startup locally. Remote staging was not executed at Stage 5 (no
+  deployment target, provider account, or credentials then); Stage 6C later
+  added a staging-only deployment, documented in
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) and
+  [`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md).
 
 ## Stage 6A deployment readiness and hardening
 
@@ -942,6 +953,8 @@ Stage 6A adds no schema change or migration; the sole Alembic head remains
   required env vars, PostgreSQL connectivity, migration command, CLI health
   check vs HTTP probes, outage/recovery behavior, and local container commands.
   Remote deployment (Stage 6B) was not authorized, implemented, or executed.
+  Stage 6C later added a staging-only deployment on Railway/Neon with optional
+  CORS configuration; production remains untouched.
 
 ## Tests
 
@@ -1579,21 +1592,23 @@ implemented and must not be presented as complete:
   connection-pool sizing/tuning, centralized log aggregation, multi-worker/HA,
   and resource limits. Stage 6A implements only application-level HTTP probes,
   database-outage `503` mapping, and sanitized application error logging.
-- Remote staging deployment, hosted PostgreSQL, DNS/TLS, CI image
-  publish/deploy jobs, or any Stage 6B work: **blocked/not executed** because no
-  existing deployment target, provider account, credentials, or
-  paid-infrastructure authorization exists. Local containerized verification
-  is documented in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md); this is not a
-  claim that remote staging was deployed.
+- Production deployment, production database changes, custom domains, CI image
+  publish/deploy jobs, or any Stage 6B production work: **not executed**.
+  Stage 6C adds a **staging-only** deployment on Railway/Neon
+  (`https://synq-api-staging.up.railway.app`) documented in
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) and
+  [`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md); production is
+  not connected to it.
 - Only the unauthenticated `GET /health/live` and `GET /health/ready` probes
   exist; there is no metrics, diagnostics, or broader `/health` API.
   `GET /health/live` checks process liveness only, `GET /health/ready` checks
   PostgreSQL with `SELECT 1`, and the separate `scripts.db_healthcheck` CLI
   remains the schema/Alembic-revision check. Public `/openapi.json` returning
   `200` does not prove database readiness.
-- Git operations for the current Stages 4/5/6A working tree: committing,
-  pushing, or opening a pull request requires explicit authorization and is not
-  part of this delivery.
+- Git operations for the original Stages 4/5/6A delivery required explicit
+  authorization. Stage 6C published only the `deployment/staging` branch to the
+  `Devansh-react/Sync_AI` GitHub repository for the staging deploy; `main` and
+  earlier stage branches were not modified.
 
 ## Troubleshooting
 
@@ -1689,10 +1704,17 @@ implemented and must not be presented as complete:
   container one-off form) when you also need the six-table/schema revision
   check. `/openapi.json` is static/public and still returns `200` during a
   database outage; do not use it as a readiness probe.
-- **Remote staging / Stage 6B not deployed** — see
-  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the verified local
-  containerized deployment/hardening procedure and observed outage/recovery
-  behavior. Remote deployment remains unapproved and unexecuted.
+- **Staging deployment (Stage 6C)** — `https://synq-api-staging.up.railway.app`
+  (Railway project `synq-backend`, environment `staging`, service `synq-api`,
+  region Singapore, source branch `deployment/staging`, Dockerfile build,
+  healthcheck `/health/ready`) backed by Neon staging branch
+  `stage6-migration-test` (`neondb`, PostgreSQL 18.7) via least-privilege role
+  `synq_staging_app`. Production is untouched. See
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for operations and
+  [`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md) for Lovable
+  setup, CORS (`CORS_ALLOWED_ORIGINS`), troubleshooting, and staging scope.
+  Validate with `GET /health/live` and `GET /health/ready`; if a deploy shows
+  `502` while starting, wait for readiness and check deployment logs.
 - **Startup vs migration vs CLI healthcheck** — the image's default `CMD` now
   runs Uvicorn (`app.main:app` on `0.0.0.0:${PORT:-8000}`, non-root `synq`), so
   the container serves HTTP. Run migrations separately with

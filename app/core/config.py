@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     app_name: str = "Synq AI"
     app_env: str = "development"
 
+    # Comma-separated browser origins allowed by CORS. Empty disables CORS
+    # headers. "*" allows any origin; safe only because the API never uses
+    # cookies/credentials (authentication is always an explicit bearer key).
+    cors_allowed_origins: str = ""
+
     database_url: str | None = Field(default=None, repr=False)
     postgres_host: str = "localhost"
     postgres_port: int = Field(default=5432, ge=1, le=65535)
@@ -76,6 +81,17 @@ class Settings(BaseSettings):
         if not url.database:
             raise ValueError("DATABASE_URL must include a database name.")
         return value
+
+    @property
+    def cors_origins(self) -> tuple[str, ...]:
+        """Parsed, de-duplicated CORS allowlist; empty tuple disables CORS."""
+
+        origins: list[str] = []
+        for raw in self.cors_allowed_origins.split(","):
+            origin = raw.strip().rstrip("/")
+            if origin and origin not in origins:
+                origins.append(origin)
+        return tuple(origins)
 
     @property
     def sqlalchemy_database_url(self) -> str:

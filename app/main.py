@@ -6,6 +6,7 @@ import logging
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -52,6 +53,25 @@ def create_app() -> FastAPI:
             "and PostgreSQL readiness probes."
         ),
     )
+    allowed_cors_origins = get_settings().cors_origins
+    if allowed_cors_origins:
+        # Added before RequestIdMiddleware so RequestId remains outermost and
+        # preflight responses also carry X-Request-ID. Browser auth is always
+        # an explicit Authorization/X-Platform-Admin-Key header, never cookies,
+        # so credentials are deliberately disabled.
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(allowed_cors_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-Platform-Admin-Key",
+            ],
+            expose_headers=["X-Request-ID"],
+            max_age=600,
+        )
     application.add_middleware(RequestIdMiddleware)
 
     @application.exception_handler(RequestValidationError)

@@ -1,14 +1,16 @@
-# Deployment and Container Operations (Stages 5–6A)
+# Deployment and Container Operations (Stages 5–6C)
 
 This document covers the containerized deployment assets in `synq-fde` after
-Stage 6A. It records what was implemented and verified locally, the correct
-split between application startup, migrations, database healthcheck, and HTTP
-probes, and the expected behavior during a PostgreSQL outage.
+Stage 6C. It records what was implemented and verified locally and on staging,
+the correct split between application startup, migrations, database
+healthcheck, and HTTP probes, and the expected behavior during a PostgreSQL
+outage.
 
-**Scope:** no remote staging/production deployment, hosted database, DNS/TLS,
-or paid infrastructure was created or verified. Remote deployment remains a
-separate, unapproved step. Stage 6A only hardens the existing image/runtime and
-adds local verification.
+**Scope:** Stage 6A verification was local only. Stage 6C now runs a **staging**
+deployment on Railway (`https://synq-api-staging.up.railway.app`, Singapore)
+backed by a non-primary Neon staging branch. **Production was not modified,
+migrated, or deployed.** Frontend/Lovable integration details are in
+[`docs/FRONTEND_INTEGRATION.md`](FRONTEND_INTEGRATION.md).
 
 ## Container image and application startup
 
@@ -57,6 +59,7 @@ network, or a reachable external/managed host if one is explicitly authorized.
 | `CREDENTIAL_ALLOW_NON_EXPIRING` | no | Default `false`; keep false unless explicitly required. |
 | `CREDENTIAL_LAST_USED_UPDATE_INTERVAL_SECONDS` | no | Default `300`; `0` updates on every authenticated request. |
 | `CREDENTIAL_ROTATION_GRACE_MINUTES` | no | Default `15` (1–1440). |
+| `CORS_ALLOWED_ORIGINS` | no | Comma-separated browser origins for CORS; empty disables CORS, `*` allows any origin (no cookies/credentials are used). |
 | `PORT` | no | Container listen port; default `8000`. |
 
 Prepare runtime environment files outside the repository, restrict their
@@ -256,6 +259,42 @@ connections) are handled distinctly from application/authentication failures:
   silently swallowed; production server logs should be access-controlled and
   monitored.
 
+## Staging deployment (Stage 6C)
+
+Staging is a separate, internet-facing environment. Production is untouched.
+
+| Item | Value |
+| --- | --- |
+| Public base URL | `https://synq-api-staging.up.railway.app` (HTTPS, Railway TLS termination) |
+| Platform | Railway project `synq-backend`, environment `staging`, service `synq-api` |
+| Region / replicas | Singapore (`asia-southeast1-eqsg3a`), 1 replica |
+| Source | GitHub `Devansh-react/Sync_AI`, branch `deployment/staging` |
+| Build / start | Repository `Dockerfile` (builder `DOCKERFILE`, `Dockerfile`); non-root Uvicorn on `$PORT` (Railway assigns `8080`) |
+| Healthcheck | `GET /health/ready` (30s timeout) |
+| Database | Neon project `synq-fde`, staging branch `stage6-migration-test` (non-primary), database `neondb`, PostgreSQL 18.7, pooled TLS endpoint (`sslmode=require&channel_binding=require`) |
+| Runtime DB role | `synq_staging_app` — least-privilege login role: SELECT/INSERT/UPDATE only on the exact business tables, no DELETE/DDL/ownership, no access to `alembic_version` |
+| Secrets | `CREDENTIAL_HMAC_SECRET`, `PLATFORM_ADMIN_API_KEY`, and `DATABASE_URL` are set only as Railway service variables; not stored in Git or build args |
+| CORS | `CORS_ALLOWED_ORIGINS=*` on staging for Lovable demo/preview origins (bearer-header auth only, no cookies) |
+
+Operational rules:
+
+- Migrations are never run at application startup. Apply them as a separate
+  operator step against the staging branch only, using an owner/DDL connection
+  and never the runtime role. The staging schema is already at head
+  (`0001_initial_schema`); automated migration on deploy is intentionally not
+  configured.
+- Pushing to `deployment/staging` triggers a Railway deploy from `Dockerfile`.
+  Roll back by redeploying the previous successful deployment or reverting a
+  commit on that branch; never auto-downgrade the database.
+- Application logs contain only startup/shutdown and access lines; secrets,
+  API keys, connection strings, and request payloads are not logged.
+- Synthetic staging verification uses unique identifiers and is removed
+  afterwards by the operator using the owner connection in dependency order
+  (the app role has no DELETE privilege).
+
+See [`docs/FRONTEND_INTEGRATION.md`](FRONTEND_INTEGRATION.md) for Lovable
+base-URL/auth/CORS setup, API contracts, and troubleshooting.
+
 ## Verified local behavior (Stages 5–6A)
 
 Stage 5 established local containerized staging-like verification: fresh image
@@ -291,9 +330,9 @@ Verified locally:
 
 Remaining limitations (not part of Stage 6A):
 
-- No remote staging/production deployment, hosted database, DNS, TLS,
-  secret-manager integration, automated backups/PITR, or CI publish/deploy job
-  was implemented or executed.
+- No production deployment, production database changes, CI publish/deploy
+  job, DNS/custom-domain, secret-manager integration, or automated
+  backup/PITR workflow was implemented. Stage 6C covers staging only.
 - No metrics endpoint, distributed tracing, rate limiting, WAF, login lockout,
   or alerting.
 - `PLATFORM_ADMIN_API_KEY` remains a single environment secret with no built-in
@@ -306,3 +345,6 @@ Remaining limitations (not part of Stage 6A):
 - Unhandled non-database programming errors still produce framework-level
   server error logs; production log aggregation/access controls are the
   operator's responsibility.
+- No end-user authentication/session layer exists; browser clients must not be
+  given admin/feed keys. Staging CORS uses `*` for demo convenience and should
+  be restricted to exact origins for production.
