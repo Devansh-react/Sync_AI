@@ -259,8 +259,10 @@ support correlation.
 
 - **Source:** branch `deployment/staging` in `Devansh-react/Sync_AI`; Railway
   service `synq-api` in project `synq-backend`, environment `staging`, region
-  Singapore. Pushes to `deployment/staging` deploy automatically from the
-  repository `Dockerfile`.
+  Singapore. The service is connected to this branch and builds the repository
+  `Dockerfile`. After pushing, verify the new deployment's commit matches the
+  branch head; if no deployment appears, trigger or reconnect the Railway
+  deployment for `deployment/staging`. Never deploy another branch to staging.
 - **Container:** non-root user `synq` (uid `10001`), Uvicorn
   `app.main:app` on `$PORT` (Railway assigns `8080`), healthcheck
   `/health/ready` (30s timeout), single replica.
